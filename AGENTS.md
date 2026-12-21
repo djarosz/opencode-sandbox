@@ -9,14 +9,15 @@ stdlib-only Python 3.10+, single file, no build step or packaging.
 
 ## Layout
 - `opencode-sandbox` — the whole launcher (~2050 lines, executable, extensions-less module).
-- `tests/test_opencode_sandbox.py` — the only test file (~2260 lines, `unittest`).
+- `opencode-sandbox-sample.yaml` — full example config; keep in sync when supported parameters change (pinned by a test).
+- `tests/test_opencode_sandbox.py` — the only test file (`unittest`).
 - `README.md` — landing page: overview, usage, env table, security model.
 - `LICENSE` — MIT (Copyright (c) 2026 Dawid Jarosz).
 No CI, Makefile, or packaging files. Keep it that way unless asked; keep `README.md`, the module docstring, and this file in sync.
 
 ## Tests
 Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
-`README.md` → Testing. Baseline: 184 tests, 20 skipped (all E2E), ~7s. Keep green.
+`README.md` → Testing. Baseline: 197 tests, 20 skipped (all E2E), ~8s. Keep green.
 
 ## Architecture map (by region, line refs drift; re-grep names)
 - Constants / env schema: top block (`DEFAULT_ALLOW_HOSTS`, `BLOCKED_NETWORKS`, `ENV_PASSTHROUGH`, `RESERVED_ENV`, `KEY_PATTERN`, `SENSITIVE_ENV_PATTERN`); env is parsed in `main()`.
@@ -41,4 +42,6 @@ Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
 1. Edit `opencode-sandbox`; keep it stdlib-only and a single file.
 2. Add/adjust a `unittest` case in `tests/test_opencode_sandbox.py` (pin intentional behaviour; use `expectedFailure` only for tracked defects).
 3. Run the tests (see `README.md` → Testing); optionally the E2E suite for sandbox/runtime paths.
-4. If you add/rename an env var, update the module docstring env list and `README.md` → Configuration.
+4. If you add/rename an env var or supported config parameter, update the
+   module docstring env/config list, `README.md` → Configuration, and
+   `opencode-sandbox-sample.yaml` (test-pinned key coverage).

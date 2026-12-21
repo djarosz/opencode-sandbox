@@ -1380,6 +1380,160 @@ class PassthroughEnvArgsTest(unittest.TestCase):
                             sandbox.extra_passthrough_names()
 
 
+class SandboxConfigTest(unittest.TestCase):
+    def write_file(self, path: Path, text: str) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_parse_yaml_subset(self) -> None:
+        text = (
+            "# top comment\n"
+            "net: offline\n"
+            "allow_hosts:  # trailing comment\n"
+            '  - openrouter.ai\n'
+            '  - "*.opencode.ai"\n'
+            'pass_env: [EDITOR, "PAGER"]\n'
+            "seccomp: false\n"
+            "port: 42000\n"
+            "tunnel_idle: 0.5\n"
+            "key: 'my-key'\n"
+        )
+        parsed = sandbox.parse_sandbox_yaml(text)
+        self.assertEqual(parsed["net"], "offline")
+        self.assertEqual(parsed["allow_hosts"], ["openrouter.ai", "*.opencode.ai"])
+        self.assertEqual(parsed["pass_env"], ["EDITOR", "PAGER"])
+        self.assertIs(parsed["seccomp"], False)
+        self.assertEqual(parsed["port"], 42000)
+        self.assertEqual(parsed["tunnel_idle"], 0.5)
+        self.assertEqual(parsed["key"], "my-key")
+
+    def test_empty_and_comment_only_file(self) -> None:
+        self.assertEqual(sandbox.parse_sandbox_yaml("# only a comment\n\n"), {})
+        self.assertEqual(
+            sandbox.parse_sandbox_yaml("allow_hosts: []\n"),
+            {"allow_hosts": []},
+        )
+
+    def test_project_overrides_user_and_env_takes_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            project = root / "project"
+            project.mkdir()
+            self.write_file(
+                home / ".config/opencode-sandbox/opencode-sandbox.yaml",
+                "net: offline\nport: 42000\n",
+            )
+            self.write_file(
+                project / "opencode-sandbox.yaml",
+                "net: host\nkey: proj\n",
+            )
+            self.assertEqual(
+                sandbox.load_sandbox_config(project, home),
+                {"net": "host", "port": "42000", "key": "proj"},
+            )
+            with mock.patch.dict(
+                sandbox.os.environ, {"OPENCODE_SANDBOX_NET": "proxy"}, clear=True
+            ):
+                sandbox.apply_sandbox_config(project, home)
+                self.assertEqual(sandbox.os.environ["OPENCODE_SANDBOX_NET"], "proxy")
+                self.assertEqual(sandbox.os.environ["OPENCODE_SANDBOX_PORT"], "42000")
+                self.assertEqual(sandbox.os.environ["OPENCODE_SANDBOX_KEY"], "proj")
+
+    def test_empty_env_var_still_takes_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            project = root / "project"
+            project.mkdir()
+            self.write_file(project / "opencode-sandbox.yaml", "key: proj\n")
+            with mock.patch.dict(
+                sandbox.os.environ, {"OPENCODE_SANDBOX_KEY": ""}, clear=True
+            ):
+                sandbox.apply_sandbox_config(project, home)
+                self.assertEqual(sandbox.os.environ["OPENCODE_SANDBOX_KEY"], "")
+
+    def test_boolean_and_list_conversions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "opencode-sandbox.yaml"
+            self.write_file(
+                path,
+                "remote_pair: true\n"
+                "seccomp: false\n"
+                "allow_hosts:\n"
+                "  - a.example\n"
+                "  - b.example\n"
+                "pass_env: [EDITOR, PAGER]\n",
+            )
+            self.assertEqual(
+                sandbox.read_sandbox_config_file(path),
+                {
+                    "remote_pair": "true",
+                    "seccomp": "0",
+                    "allow_hosts": "a.example b.example",
+                    "pass_env": "EDITOR PAGER",
+                },
+            )
+
+    def test_missing_files_are_a_noop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            self.assertEqual(sandbox.load_sandbox_config(project, root / "home"), {})
+
+    def test_sample_config_is_valid_and_covers_all_keys(self) -> None:
+        sample = SCRIPT.parent / "opencode-sandbox-sample.yaml"
+        values = sandbox.read_sandbox_config_file(sample)
+        self.assertEqual(set(values), set(sandbox.CONFIG_KEY_ENV))
+        self.assertEqual(
+            sandbox.split_patterns(values["allow_hosts"]),
+            sandbox.split_patterns(sandbox.DEFAULT_ALLOW_HOSTS),
+        )
+
+    def test_malformed_yaml_is_fatal(self) -> None:
+        cases = {
+            "unterminated quote": "net: 'offline\n",
+            "unterminated flow": "allow_hosts: [a, b\n",
+            "tab indent": "allow_hosts:\n\t- a\n",
+            "duplicate key": "net: offline\nnet: host\n",
+            "stray list item": "- a\n",
+            "nested mapping": "net:\n  nested: x\n",
+            "missing colon": "net offline\n",
+        }
+        for label, text in cases.items():
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "opencode-sandbox.yaml"
+                    self.write_file(path, text)
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.read_sandbox_config_file(path)
+                    self.assertIn("invalid config file", stderr.getvalue())
+
+    def test_unknown_key_and_wrong_types_are_fatal(self) -> None:
+        cases = {
+            "bogus: 1\n": "unknown config key 'bogus'",
+            'port: "42000"\n': "invalid value for 'port'",
+            "remote_pair: yes\n": "invalid value for 'remote_pair'",
+            "allow_hosts: [1]\n": "invalid value for 'allow_hosts'",
+            "net: true\n": "invalid value for 'net'",
+            "seccomp: 0\n": "invalid value for 'seccomp'",
+        }
+        for text, needle in cases.items():
+            with self.subTest(text=text):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "opencode-sandbox.yaml"
+                    self.write_file(path, text)
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.read_sandbox_config_file(path)
+                    self.assertIn(needle, stderr.getvalue())
+
+
 class _BlockingReader:
     async def read(self, _size: int) -> bytes:
         await asyncio.sleep(3600)
@@ -1990,6 +2144,59 @@ class CliBehaviourTest(unittest.TestCase):
         entries = [entry for entry in root.iterdir() if entry.is_dir()]
         self.assertEqual(len(entries), 1, entries)
         self.assertRegex(entries[0].name, r"^[0-9a-f]{16}$")
+
+    def test_project_yaml_config_is_applied(self) -> None:
+        (self.root / "opencode-sandbox.yaml").write_text(
+            "net: offline\nkey: from-yaml\n", encoding="utf-8"
+        )
+        result = self.run_script(
+            env={
+                "PATH": str(self.stub_bin),
+                "BWRAP_ARGV_OUT": str(self.root / "argv.txt"),
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(
+            (self.home / ".local/state/opencode-sandbox/from-yaml").is_dir()
+        )
+
+    def test_user_yaml_config_is_applied(self) -> None:
+        user_config = self.home / ".config/opencode-sandbox/opencode-sandbox.yaml"
+        user_config.parent.mkdir(parents=True)
+        user_config.write_text("net: offline\n", encoding="utf-8")
+        result = self.run_script(
+            env={
+                "PATH": str(self.stub_bin),
+                "BWRAP_ARGV_OUT": str(self.root / "argv.txt"),
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_env_overrides_yaml_config(self) -> None:
+        (self.root / "opencode-sandbox.yaml").write_text(
+            "net: offline\n", encoding="utf-8"
+        )
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "bogus",
+                "PATH": str(self.stub_bin),
+            }
+        )
+        self.assert_dies(result, "invalid OPENCODE_SANDBOX_NET: bogus")
+
+    def test_invalid_project_yaml_config_fails_before_bwrap(self) -> None:
+        (self.root / "opencode-sandbox.yaml").write_text(
+            "unknown_setting: 1\n", encoding="utf-8"
+        )
+        result = self.run_script(
+            env={
+                "PATH": str(self.stub_bin),
+                "BWRAP_ARGV_OUT": str(self.root / "argv.txt"),
+            }
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("unknown config key 'unknown_setting'", result.stderr)
+        self.assertFalse((self.root / "argv.txt").exists())
 
 
 E2E_STUB = '''#!/usr/bin/env python3

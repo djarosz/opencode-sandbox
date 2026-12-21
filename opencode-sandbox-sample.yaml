@@ -1,0 +1,87 @@
+# opencode-sandbox configuration sample.
+#
+# Copy to one of:
+#   ~/.config/opencode-sandbox/opencode-sandbox.yaml   (user-wide)
+#   ./opencode-sandbox.yaml                            (project; overrides user per key)
+#
+# Precedence (highest to lowest):
+#   real env var > ./opencode-sandbox.yaml > ~/.config/opencode-sandbox/opencode-sandbox.yaml > built-in default
+#
+# Real OPENCODE_SANDBOX_* environment variables always override the value
+# from this file (including overriding it with an empty string). Unknown keys,
+# wrong types and malformed YAML are fatal. Parsed by a built-in YAML-subset
+# reader: comments, scalars, booleans, ints/floats, quoted strings, block
+# lists and one-line flow lists only.
+
+# Network isolation mode.
+# Values: proxy (allowlisted CONNECT proxy, requires pasta) | offline (no
+# network, loopback only) | host (share host network, legacy, no isolation).
+# Env override: OPENCODE_SANDBOX_NET
+net: proxy
+
+# Userspace network helper used in proxy mode.
+# Values: auto (require pasta, fail closed if missing) | pasta (splice-only,
+# forwards only the proxy port) | slirp4netns (weaker, opt-in NAT fallback).
+# Env override: OPENCODE_SANDBOX_NET_BACKEND
+net_backend: auto
+
+# Proxy host allowlist: list of hosts, or one space/comma-separated string.
+# Supports exact hosts and wildcard subdomains ("*.example.com"); wildcards do
+# not match the bare apex domain. Empty is a fatal error in proxy mode.
+# Env override: OPENCODE_SANDBOX_ALLOW_HOSTS
+allow_hosts:
+  - openrouter.ai
+  - models.dev
+  - ollama.com
+  - "*.ollama.com"
+  - registry.ollama.ai
+  - opencode.ai
+  - "*.opencode.ai"
+  - mcp.exa.ai
+  - mcp.firecrawl.dev
+  - search.parallel.ai
+  - api.perplexity.ai
+  - api.tavily.com
+  - agent.tinyfish.ai
+  - api.anthropic.com
+
+# Per-project state directory key.
+# Values: string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63} (single path
+# component; no separators or ".."). Default: first 16 hex chars of
+# sha256(project directory path).
+# Env override: OPENCODE_SANDBOX_KEY
+key: my-project-key
+
+# In-sandbox opencode server port.
+# Values: integer 1-65535. Default: random free port in 42000-49999.
+# Env override: OPENCODE_SANDBOX_PORT
+port: 42000
+
+# Enable `opencode pair --remote` support.
+# Values: true | false. true gives the sandbox a writable copy of the opencode
+# config tree and adds remote-pair hosts to the proxy allowlist; this exposes
+# the sandbox server to the internet. Default: false.
+# Env override: OPENCODE_SANDBOX_REMOTE_PAIR (truthy: 1, true, yes, on)
+remote_pair: false
+
+# Extra seccomp syscall filter (defense in depth).
+# Values: true | false. false disables the filter (sets SECCOMP=0).
+# Env override: OPENCODE_SANDBOX_SECCOMP (0 disables; default enabled)
+seccomp: true
+
+# Extra host env var names forwarded into the sandbox, on top of the built-in
+# locale/terminal passthrough list.
+# Values: list of strings, or one space/comma-separated string. Each name must
+# match [A-Za-z_][A-Za-z0-9_]*; HOME, PATH, SDKMAN_DIR, JAVA_HOME and proxy
+# variables cannot be overridden; secret-like names (API_KEY, TOKEN, SECRET,
+# PASSWORD, etc.) are rejected. Values appear in the process argv.
+# Env override: OPENCODE_SANDBOX_PASS_ENV
+pass_env:
+  - EDITOR
+  - PAGER
+
+# Per-tunnel idle limit for the proxy.
+# Values: non-negative finite number of seconds; 0 disables the limit.
+# Default: 1800.
+# Env override: OPENCODE_SANDBOX_TUNNEL_IDLE
+tunnel_idle: 1800

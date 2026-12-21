@@ -101,6 +101,41 @@ The sandboxed process starts from a cleared environment: only `HOME`, `PATH`,
 passthrough list are forwarded. The in-sandbox `service.json` gets a random
 per-run password and never the host one.
 
+### YAML config file
+
+Settings can also be placed in `~/.config/opencode-sandbox/opencode-sandbox.yaml`
+(user-wide) or `./opencode-sandbox.yaml` (project; overrides the user file per
+key). Real `OPENCODE_SANDBOX_*` environment variables always take precedence.
+The file is parsed with a small built-in YAML-subset reader (comments, scalars,
+booleans, ints/floats, quoted strings, block/flow lists; no nested mappings,
+anchors or tabs). Unknown keys, wrong types and malformed YAML are fatal.
+
+```yaml
+net: proxy                 # proxy | offline | host
+net_backend: auto          # auto | pasta | slirp4netns
+allow_hosts:               # list or a space/comma-separated string
+  - openrouter.ai
+  - models.dev
+  - "*.opencode.ai"
+key: my-project-key        # optional state-dir key
+port: 42000                # optional, 1-65535
+remote_pair: false         # true | false
+seccomp: true              # false disables the seccomp filter
+pass_env:                  # list or comma-separated string
+  - EDITOR
+  - PAGER
+tunnel_idle: 1800          # seconds; 0 disables
+```
+
+Keys map to the env vars above: `net` → `OPENCODE_SANDBOX_NET`,
+`net_backend` → `OPENCODE_SANDBOX_NET_BACKEND`, `allow_hosts` →
+`OPENCODE_SANDBOX_ALLOW_HOSTS`, `key` → `OPENCODE_SANDBOX_KEY`, `port` →
+`OPENCODE_SANDBOX_PORT`, `remote_pair` → `OPENCODE_SANDBOX_REMOTE_PAIR`,
+`seccomp` → `OPENCODE_SANDBOX_SECCOMP`, `pass_env` →
+`OPENCODE_SANDBOX_PASS_ENV`, `tunnel_idle` → `OPENCODE_SANDBOX_TUNNEL_IDLE`.
+
+See `opencode-sandbox-sample.yaml` in the repository for the full example.
+
 ## Security model
 
 The sandbox constrains **writes** and **network egress**. It is **not** a
