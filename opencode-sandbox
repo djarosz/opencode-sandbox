@@ -1,0 +1,1109 @@
+#!/usr/bin/env python3
+"""Run opencode inside a bubblewrap sandbox with configurable network isolation.
+
+Environment variables:
+  HOME
+      Home directory used to locate config, data, cache and state paths.
+  OPENCODE_SANDBOX_NET
+      Network isolation mode:
+        proxy   - no external network in the sandbox; pasta (splice-only)
+                  forwards only the loopback TCP port of the host-side
+                  CONNECT proxy with a host allowlist (default)
+        offline - no network in the sandbox and no proxy (loopback only)
+        host    - legacy behavior, shared network with the host
+  OPENCODE_SANDBOX_KEY
+      Override the per-project key used for the sandbox state directory.
+      Default: first 16 hex chars of sha256(project directory path).
+  OPENCODE_SANDBOX_PORT
+      Port for the in-sandbox opencode server.
+      Default: random free port in range 42000-49999.
+  OPENCODE_SANDBOX_ALLOW_HOSTS
+      Space- or comma-separated host allowlist for the proxy in proxy mode.
+      Supports exact hosts and wildcard subdomains ("*.example.com").
+      Default: DEFAULT_ALLOW_HOSTS (OpenRouter, models.dev, Ollama Cloud,
+      OpenCode models, and OpenCode web search providers).
+  OPENCODE_SANDBOX_SECCOMP
+      Set to "0" to disable the extra seccomp filter (enabled by default).
+  SDKMAN_DIR
+      SDKMAN installation directory. Default: $HOME/.sdkman.
+  JAVA_HOME
+      Java home added to the sandbox PATH.
+      Default: $SDKMAN_DIR/candidates/java/current.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import ipaddress
+import json
+import os
+import random
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import BinaryIO, NoReturn, Sequence
+
+HOME = Path(os.environ.get("HOME") or Path.home())
+
+CONFIG_DIR = HOME / ".config/opencode"
+SHARE_DIR = HOME / ".local/share/opencode"
+STATE_DIR = HOME / ".local/state/opencode"
+CACHE_DIR = HOME / ".cache/opencode"
+SANDBOX_ROOT = HOME / ".local/state/opencode-sandbox"
+
+SANDBOX_PATH_BASE = "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin"
+DEFAULT_ALLOW_HOSTS = (
+    # OpenRouter and model catalog
+    "openrouter.ai models.dev "
+    # Ollama Cloud models
+    "ollama.com *.ollama.com registry.ollama.ai "
+    # OpenCode models / Go / Console
+    "opencode.ai *.opencode.ai "
+    # OpenCode web search providers (https://opencode.ai/docs/websearch/)
+    "mcp.exa.ai mcp.firecrawl.dev search.parallel.ai "
+    "api.perplexity.ai api.tavily.com agent.tinyfish.ai api.anthropic.com"
+)
+PROXY_PORT = 443
+
+MAX_HEADER = 32768
+HANDSHAKE_TIMEOUT = 10.0
+CONNECT_TIMEOUT = 10.0
+
+SDK_SHIM = """#!/usr/bin/env bash
+set -eo pipefail
+: "${SDKMAN_DIR:=$HOME/.sdkman}"
+export SDKMAN_DIR
+# shellcheck disable=SC1091
+source "$SDKMAN_DIR/bin/sdkman-init.sh"
+sdk "$@"
+"""
+
+NET_SYNC_WAIT = """while [ ! -e "$1" ]; do sleep 0.02; done
+rm -f -- "$1"
+shift
+exec "$@"
+"""
+
+# Seccomp constants and syscall tables used to build a small cBPF filter.
+AUDIT_ARCH_X86_64 = 0xC000003E
+AUDIT_ARCH_AARCH64 = 0xC00000B7
+AUDIT_ARCH_RISCV64 = 0xC00000F3
+
+SYSCALLS_X86_64 = {
+    "mount": 165,
+    "umount2": 166,
+    "pivot_root": 155,
+    "chroot": 161,
+    "setns": 308,
+    "unshare": 272,
+    "ptrace": 101,
+    "process_vm_readv": 310,
+    "process_vm_writev": 311,
+    "kcmp": 312,
+    "kexec_load": 246,
+    "kexec_file_load": 320,
+    "bpf": 321,
+    "perf_event_open": 298,
+    "userfaultfd": 323,
+    "keyctl": 250,
+    "add_key": 248,
+    "request_key": 249,
+    "reboot": 169,
+    "swapon": 167,
+    "swapoff": 168,
+    "open_by_handle_at": 304,
+    "name_to_handle_at": 303,
+    "iopl": 172,
+    "ioperm": 173,
+    "personality": 135,
+    "move_mount": 429,
+    "open_tree": 428,
+    "fsopen": 430,
+    "fsconfig": 431,
+    "fsmount": 432,
+    "fspick": 433,
+    "mount_setattr": 442,
+    "pidfd_getfd": 438,
+    "init_module": 175,
+    "finit_module": 313,
+    "delete_module": 176,
+    "socket": 41,
+    "clone": 56,
+    "clone3": 435,
+}
+
+# asm-generic numbers (aarch64, riscv64).
+SYSCALLS_GENERIC = {
+    "mount": 40,
+    "umount2": 39,
+    "pivot_root": 41,
+    "chroot": 51,
+    "setns": 268,
+    "unshare": 97,
+    "ptrace": 117,
+    "process_vm_readv": 270,
+    "process_vm_writev": 271,
+    "kcmp": 272,
+    "kexec_load": 104,
+    "kexec_file_load": 294,
+    "bpf": 280,
+    "perf_event_open": 241,
+    "userfaultfd": 282,
+    "keyctl": 219,
+    "add_key": 217,
+    "request_key": 218,
+    "reboot": 142,
+    "swapon": 224,
+    "swapoff": 225,
+    "open_by_handle_at": 265,
+    "name_to_handle_at": 264,
+    "personality": 92,
+    "move_mount": 429,
+    "open_tree": 428,
+    "fsopen": 430,
+    "fsconfig": 431,
+    "fsmount": 432,
+    "fspick": 433,
+    "mount_setattr": 442,
+    "pidfd_getfd": 438,
+    "init_module": 105,
+    "finit_module": 273,
+    "delete_module": 106,
+    "socket": 198,
+    "clone": 220,
+    "clone3": 435,
+}
+
+BPF_LD_ABS = 0x20
+BPF_JA = 0x05
+BPF_JEQ = 0x15
+BPF_JGE = 0x35
+BPF_AND = 0x54
+BPF_RET = 0x06
+SECCOMP_RET_ALLOW = 0x7FFF0000
+SECCOMP_RET_KILL_PROCESS = 0x80000000
+SECCOMP_RET_ERRNO_EPERM = 0x00050000 | 1
+SECCOMP_RET_ERRNO_ENOSYS = 0x00050000 | 38
+CLONE_NAMESPACE_FLAGS = 0x7E020080  # CLONE_NEW* flags
+SOCK_DOMAIN_ALLOWLIST = (1, 2, 10, 16)  # AF_UNIX, AF_INET, AF_INET6, AF_NETLINK
+
+
+class BpfAssembler:
+    def __init__(self) -> None:
+        self.ins: list[list[int]] = []
+        self.labels: dict[str, int] = {}
+        self.fixups: list[tuple[int, int, str]] = []
+
+    def label(self, name: str) -> None:
+        self.labels[name] = len(self.ins)
+
+    def ld(self, offset: int) -> None:
+        self.ins.append([BPF_LD_ABS, 0, 0, offset])
+
+    def and_(self, value: int) -> None:
+        self.ins.append([BPF_AND, 0, 0, value])
+
+    def ret(self, value: int) -> None:
+        self.ins.append([BPF_RET, 0, 0, value])
+
+    def ja(self, label: str) -> None:
+        idx = len(self.ins)
+        self.ins.append([BPF_JA, 0, 0, 0])
+        self.fixups.append((idx, 3, label))
+
+    def jeq(self, value: int, label: str | None = None) -> None:
+        idx = len(self.ins)
+        self.ins.append([BPF_JEQ, 0, 0, value])
+        if label is not None:
+            self.fixups.append((idx, 1, label))
+
+    def jge(self, value: int, label: str) -> None:
+        idx = len(self.ins)
+        self.ins.append([BPF_JGE, 0, 0, value])
+        self.fixups.append((idx, 1, label))
+
+    def emit(self) -> bytes:
+        for idx, field, label in self.fixups:
+            target = self.labels[label]
+            offset = target - (idx + 1)
+            if field == 3:
+                self.ins[idx][field] = offset & 0xFFFFFFFF
+            else:
+                if offset < 0 or offset > 255:
+                    raise ValueError(f"seccomp jump too far to {label}: {offset}")
+                self.ins[idx][field] = offset
+        return b"".join(struct.pack("<HBBI", *ins) for ins in self.ins)
+
+
+def build_seccomp_filter() -> bytes | None:
+    machine = os.uname().machine.lower()
+    if machine in ("x86_64", "amd64"):
+        table = SYSCALLS_X86_64
+        arch = AUDIT_ARCH_X86_64
+        x32_check = True
+    elif machine in ("aarch64", "arm64"):
+        table = SYSCALLS_GENERIC
+        arch = AUDIT_ARCH_AARCH64
+        x32_check = False
+    elif machine == "riscv64":
+        table = SYSCALLS_GENERIC
+        arch = AUDIT_ARCH_RISCV64
+        x32_check = False
+    else:
+        return None
+
+    asm = BpfAssembler()
+    asm.ld(4)  # seccomp_data.arch
+    asm.jeq(arch, "arch_ok")
+    asm.ret(SECCOMP_RET_KILL_PROCESS)
+    asm.label("arch_ok")
+    asm.ld(0)  # seccomp_data.nr
+    if x32_check:
+        asm.jge(0x40000000, "kill")
+    asm.jeq(table["clone3"], "clone3")
+    asm.jeq(table["clone"], "clone")
+    asm.jeq(table["socket"], "socket")
+    for name, number in sorted(table.items(), key=lambda item: item[1]):
+        if name in ("clone", "clone3", "socket"):
+            continue
+        asm.jeq(number, "deny")
+    asm.ret(SECCOMP_RET_ALLOW)
+
+    asm.label("clone3")
+    asm.ret(SECCOMP_RET_ERRNO_ENOSYS)
+
+    asm.label("clone")
+    asm.ld(16)  # args[0] low 32 bits: flags
+    asm.and_(CLONE_NAMESPACE_FLAGS)
+    asm.jeq(0, "allow")
+    asm.ja("deny")
+
+    asm.label("socket")
+    asm.ld(16)  # args[0] low 32 bits: domain
+    for domain in SOCK_DOMAIN_ALLOWLIST:
+        asm.jeq(domain, "socktype")
+    asm.ja("deny")
+    asm.label("socktype")
+    asm.ld(24)  # args[1] low 32 bits: type
+    asm.and_(0x0F)
+    asm.jeq(3, "deny")  # SOCK_RAW
+    asm.jeq(10, "deny")  # SOCK_PACKET
+    asm.label("allow")
+    asm.ret(SECCOMP_RET_ALLOW)
+    asm.label("deny")
+    asm.ret(SECCOMP_RET_ERRNO_EPERM)
+    asm.label("kill")
+    asm.ret(SECCOMP_RET_KILL_PROCESS)
+    return asm.emit()
+
+
+def open_seccomp_filter() -> BinaryIO | None:
+    if os.environ.get("OPENCODE_SANDBOX_SECCOMP", "1") == "0":
+        return None
+    data = build_seccomp_filter()
+    if data is None:
+        print(
+            f"Uwaga: brak tabeli seccomp dla architektury {os.uname().machine}; pomijam filtr",
+            file=sys.stderr,
+        )
+        return None
+    handle = tempfile.TemporaryFile()
+    handle.write(data)
+    handle.flush()
+    os.lseek(handle.fileno(), 0, os.SEEK_SET)
+    os.set_inheritable(handle.fileno(), True)
+    return handle
+
+
+def die(message: str) -> NoReturn:
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def pick_port() -> int | None:
+    rng = random.SystemRandom()
+    for _ in range(64):
+        port = rng.randrange(42000, 50000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
+    return None
+
+
+def split_patterns(value: str) -> list[str]:
+    return [part for part in value.replace(",", " ").split() if part]
+
+
+def matches_host(host: str, patterns: Sequence[str]) -> bool:
+    host = host.lower().rstrip(".")
+    for pattern in patterns:
+        pattern = pattern.lower().rstrip(".")
+        if not pattern:
+            continue
+        if pattern.startswith("*."):
+            suffix = pattern[1:]
+            if host.endswith(suffix) and len(host) > len(suffix):
+                return True
+        elif host == pattern:
+            return True
+    return False
+
+
+def is_public_ip(value: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def split_authority(authority: str) -> tuple[str, int]:
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end == -1 or authority[end + 1 : end + 2] != ":":
+            raise ValueError(authority)
+        host, port = authority[1:end], authority[end + 2 :]
+    else:
+        host, sep, port = authority.rpartition(":")
+        if not sep or not host:
+            raise ValueError(authority)
+    if not port.isdigit():
+        raise ValueError(authority)
+    return host, int(port)
+
+
+class SandboxProxy:
+    """Allowlisted HTTPS CONNECT proxy listening on host loopback TCP."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        patterns: Sequence[str],
+        log_path: Path,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.patterns = tuple(patterns)
+        self.log_path = log_path
+        self._thread = threading.Thread(target=self._run, name="sandbox-proxy", daemon=True)
+        self._ready = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._error: BaseException | None = None
+
+    def start(self) -> None:
+        self._thread.start()
+        if not self._ready.wait(timeout=5):
+            raise RuntimeError("timeout waiting for proxy to start")
+        if self._error is not None:
+            raise RuntimeError(f"proxy failed to start: {self._error}") from self._error
+
+    def stop(self) -> None:
+        if self._loop is not None and self._stop_event is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._stop_event.set)
+            except RuntimeError:
+                pass
+        if self._thread.is_alive():
+            self._thread.join(timeout=2)
+
+    def _run(self) -> None:
+        try:
+            asyncio.run(self._serve())
+        except BaseException as exc:  # surface startup failures to start()
+            self._error = exc
+            self._ready.set()
+
+    async def _serve(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._stop_event = asyncio.Event()
+        server = await asyncio.start_server(
+            self._client_connected,
+            host=self.host,
+            port=self.port,
+            limit=MAX_HEADER,
+        )
+        sockets = server.sockets or ()
+        if sockets:
+            self.port = sockets[0].getsockname()[1]
+        self._ready.set()
+        async with server:
+            await self._stop_event.wait()
+
+    async def _client_connected(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        await self._handle(reader, writer)
+
+    def _log(self, message: str) -> None:
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n"
+        try:
+            with self.log_path.open("a", encoding="utf-8") as log_file:
+                log_file.write(line)
+        except OSError:
+            pass
+
+    @staticmethod
+    async def _send_status(writer: asyncio.StreamWriter, status: str) -> None:
+        try:
+            writer.write(f"HTTP/1.1 {status}\r\nConnection: close\r\n\r\n".encode())
+            await writer.drain()
+        except Exception:
+            pass
+
+    @staticmethod
+    async def _pipe(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except (ConnectionError, OSError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _handle(
+        self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
+    ) -> None:
+        server_writer: asyncio.StreamWriter | None = None
+        try:
+            try:
+                head = await asyncio.wait_for(
+                    client_reader.readuntil(b"\r\n\r\n"), HANDSHAKE_TIMEOUT
+                )
+            except (
+                asyncio.IncompleteReadError,
+                asyncio.LimitOverrunError,
+                TimeoutError,
+                OSError,
+            ):
+                return
+
+            request_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+            parts = request_line.split()
+            if len(parts) != 3:
+                self._log(f"DENY malformed request={request_line!r}")
+                await self._send_status(client_writer, "400 Bad Request")
+                return
+
+            method, target, _version = parts
+            if method != "CONNECT":
+                self._log(f"DENY method={method} target={target}")
+                await self._send_status(client_writer, "405 Method Not Allowed")
+                return
+
+            try:
+                host, port = split_authority(target)
+            except ValueError:
+                self._log(f"DENY authority={target}")
+                await self._send_status(client_writer, "400 Bad Request")
+                return
+
+            if port != PROXY_PORT:
+                self._log(f"DENY port {host}:{port}")
+                await self._send_status(client_writer, "403 Forbidden")
+                return
+
+            if not matches_host(host, self.patterns):
+                self._log(f"DENY host {host}:{port}")
+                await self._send_status(client_writer, "403 Forbidden")
+                return
+
+            loop = asyncio.get_running_loop()
+            try:
+                infos = await loop.getaddrinfo(
+                    host, PROXY_PORT, type=socket.SOCK_STREAM
+                )
+            except OSError as exc:
+                self._log(f"DENY resolve {host}: {exc}")
+                await self._send_status(client_writer, "502 Bad Gateway")
+                return
+
+            addresses: list[str] = []
+            for family, _type, _proto, _canon, sockaddr in infos:
+                if family not in (socket.AF_INET, socket.AF_INET6):
+                    continue
+                ip = sockaddr[0]
+                if not is_public_ip(ip):
+                    self._log(f"DENY non-public address {host} -> {ip}")
+                    await self._send_status(client_writer, "403 Forbidden")
+                    return
+                if ip not in addresses:
+                    addresses.append(ip)
+
+            if not addresses:
+                self._log(f"DENY no address {host}")
+                await self._send_status(client_writer, "502 Bad Gateway")
+                return
+
+            server_reader: asyncio.StreamReader | None = None
+            last_error: Exception | None = None
+            for ip in addresses:
+                try:
+                    server_reader, server_writer = await asyncio.wait_for(
+                        asyncio.open_connection(ip, PROXY_PORT), CONNECT_TIMEOUT
+                    )
+                    break
+                except (OSError, TimeoutError) as exc:
+                    last_error = exc
+
+            if server_reader is None or server_writer is None:
+                self._log(f"FAIL connect {host}:{PROXY_PORT}: {last_error}")
+                await self._send_status(client_writer, "502 Bad Gateway")
+                return
+
+            client_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await client_writer.drain()
+
+            await asyncio.gather(
+                self._pipe(client_reader, server_writer),
+                self._pipe(server_reader, client_writer),
+            )
+        except (ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        except Exception as exc:
+            self._log(f"ERROR {type(exc).__name__}: {exc}")
+        finally:
+            for writer in (server_writer, client_writer):
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+
+
+def write_host_service_config(path: Path, sandbox_port: int) -> None:
+    data: dict[str, object] = {}
+    host_config = CONFIG_DIR / "service.json"
+    if host_config.is_file():
+        try:
+            host_data = json.loads(host_config.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            host_data = None
+        if isinstance(host_data, dict) and isinstance(host_data.get("password"), str):
+            data["password"] = host_data["password"]
+    data["port"] = sandbox_port
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def write_sdk_shim(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(SDK_SHIM, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def terminate_process(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+            proc.wait()
+        except OSError:
+            pass
+
+
+def wait_bwrap_process(proc: subprocess.Popen) -> int:
+    try:
+        returncode = proc.wait()
+    except BaseException:
+        terminate_process(proc)
+        raise
+    return 128 - returncode if returncode < 0 else returncode
+
+
+def run_bwrap(args: list[str], pass_fds: Sequence[int] = ()) -> int:
+    proc = subprocess.Popen(args, pass_fds=tuple(pass_fds))
+    return wait_bwrap_process(proc)
+
+
+def log_tail(path: Path | None, count: int = 5) -> str:
+    if path is None:
+        return ""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-count:]
+    except OSError:
+        return ""
+    return "\n" + "\n".join(lines) if lines else ""
+
+
+def run_bwrap_proxy(
+    bwrap_args: list[str],
+    pass_fds: list[int],
+    status_r: int,
+    status_w: int,
+    *,
+    pasta_bin: str,
+    pasta_pidfile: Path,
+    pasta_log: Path,
+    go_host: Path,
+    local_port: int,
+) -> int:
+    proc: subprocess.Popen | None = None
+    pasta_proc: subprocess.Popen | None = None
+    status_reader = None
+    try:
+        proc = subprocess.Popen(bwrap_args, pass_fds=tuple(pass_fds))
+        os.close(status_w)
+        status_w = -1
+        status_reader = os.fdopen(status_r, "r", encoding="utf-8", errors="replace")
+        status_r = -1
+
+        line = status_reader.readline()
+        if not line:
+            die("bwrap zakończył się przed uruchomieniem procesu w sandboxie")
+        try:
+            info = json.loads(line)
+            child_pid = info["child-pid"]
+            if not isinstance(child_pid, int):
+                raise TypeError
+        except (KeyError, TypeError, json.JSONDecodeError) as exc:
+            die(f"Nieprawidłowy status bwrap: {line.strip()!r}")
+
+        try:
+            pasta_pidfile.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            pasta_log.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            go_host.unlink()
+        except FileNotFoundError:
+            pass
+
+        pasta_cmd = [
+            pasta_bin,
+            "--foreground",
+            "--splice-only",
+            "-4",
+            "-T",
+            f"{local_port}:127.0.0.1/{local_port}",
+            "-t",
+            "none",
+            "-u",
+            "none",
+            "-U",
+            "none",
+            "--no-udp",
+            "--no-icmp",
+            "--no-dhcp",
+            "--no-dhcpv6",
+            "--no-ndp",
+            "--no-ra",
+            "--no-map-gw",
+            "--pid",
+            str(pasta_pidfile),
+            "--log-file",
+            str(pasta_log),
+            str(child_pid),
+        ]
+        pasta_proc = subprocess.Popen(
+            pasta_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        deadline = time.monotonic() + 5.0
+        ready = False
+        while time.monotonic() < deadline:
+            if pasta_proc.poll() is not None:
+                break
+            try:
+                if pasta_pidfile.exists() and pasta_pidfile.read_text(encoding="utf-8").strip():
+                    ready = True
+                    break
+            except OSError:
+                pass
+            time.sleep(0.02)
+
+        if not ready or pasta_proc.poll() is not None:
+            detail = (
+                f"pasta zakończył się z kodem {pasta_proc.returncode}"
+                if pasta_proc.poll() is not None
+                else "timeout oczekiwania na gotowość pasta"
+            )
+            die(
+                f"Nie udało się skonfigurować sieci przez pasta: {detail} "
+                f"(log: {pasta_log}){log_tail(pasta_log)}"
+            )
+
+        go_host.write_text("go\n", encoding="utf-8")
+        return wait_bwrap_process(proc)
+    finally:
+        if status_reader is not None:
+            try:
+                status_reader.close()
+            except OSError:
+                pass
+        if status_r >= 0:
+            try:
+                os.close(status_r)
+            except OSError:
+                pass
+        if status_w >= 0:
+            try:
+                os.close(status_w)
+            except OSError:
+                pass
+        if pasta_proc is not None:
+            terminate_process(pasta_proc)
+        if proc is not None and proc.poll() is None:
+            terminate_process(proc)
+        for path in (go_host, pasta_pidfile):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def main() -> int:
+    project_dir = Path.cwd().resolve()
+    project_key = os.environ.get("OPENCODE_SANDBOX_KEY") or hashlib.sha256(
+        str(project_dir).encode()
+    ).hexdigest()[:16]
+    sandbox_state_dir = SANDBOX_ROOT / project_key
+    sandbox_service_config = sandbox_state_dir / "service-config.json"
+
+    net_mode = os.environ.get("OPENCODE_SANDBOX_NET", "proxy")
+    if net_mode not in {"proxy", "offline", "host"}:
+        die(f"Nieprawidłowy OPENCODE_SANDBOX_NET: {net_mode} (proxy|offline|host)")
+
+    allow_hosts = split_patterns(
+        os.environ.get("OPENCODE_SANDBOX_ALLOW_HOSTS", DEFAULT_ALLOW_HOSTS)
+    )
+    if net_mode == "proxy" and not allow_hosts:
+        die("OPENCODE_SANDBOX_ALLOW_HOSTS nie może być puste w trybie proxy")
+
+    pasta_bin = shutil.which("pasta") if net_mode == "proxy" else None
+    if net_mode == "proxy" and not pasta_bin:
+        die("Brak pasta w PATH (pakiet passt)")
+
+    for directory in (
+        CONFIG_DIR,
+        SHARE_DIR,
+        STATE_DIR,
+        sandbox_state_dir,
+        CACHE_DIR,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    opencode_bin = shutil.which("opencode")
+    if not opencode_bin:
+        die("Brak opencode w PATH")
+    opencode_real = Path(opencode_bin).resolve()
+
+    sandbox_port_env = os.environ.get("OPENCODE_SANDBOX_PORT")
+    if sandbox_port_env:
+        try:
+            sandbox_port = int(sandbox_port_env)
+        except ValueError:
+            die(f"Nieprawidłowy OPENCODE_SANDBOX_PORT: {sandbox_port_env}")
+    else:
+        sandbox_port = pick_port() or 4096
+
+    extra_binds: list[str] = []
+    if not opencode_real.is_relative_to(Path("/usr")):
+        opencode_dir = opencode_real.parent
+        extra_binds += ["--ro-bind", str(opencode_dir), str(opencode_dir)]
+
+    write_host_service_config(sandbox_service_config, sandbox_port)
+    extra_binds += [
+        "--bind",
+        str(sandbox_service_config),
+        str(CONFIG_DIR / "service.json"),
+    ]
+
+    sdkman_dir = Path(os.environ.get("SDKMAN_DIR") or HOME / ".sdkman")
+    java_home_env = os.environ.get("JAVA_HOME")
+    java_home = Path(java_home_env) if java_home_env else sdkman_dir / "candidates/java/current"
+    sandbox_bin = CONFIG_DIR / "sandbox-bin"
+
+    if sdkman_dir.is_dir():
+        extra_binds += ["--ro-bind", str(sdkman_dir), str(sdkman_dir)]
+        sdkman_var = sdkman_dir / "var"
+        if sdkman_var.is_dir():
+            extra_binds += ["--bind", str(sdkman_var), str(sdkman_var)]
+        write_sdk_shim(sandbox_bin / "sdk")
+
+    path_entries = SANDBOX_PATH_BASE.split(":")
+    if (java_home / "bin").is_dir():
+        path_entries.insert(0, str(java_home / "bin"))
+    sdk_shim = sandbox_bin / "sdk"
+    if sdk_shim.exists() and os.access(sdk_shim, os.X_OK):
+        path_entries.insert(0, str(sandbox_bin))
+    sandbox_path = ":".join(path_entries)
+
+    proxy: SandboxProxy | None = None
+    seccomp_file: BinaryIO | None = None
+    net_args: list[str] = []
+    net_resolv_binds: list[str] = []
+    proxy_env: list[str] = []
+    status_r = -1
+    status_w = -1
+    go_host: Path | None = None
+    pasta_pidfile: Path | None = None
+    pasta_log: Path | None = None
+    pasta_port = 0
+    status_args: list[str] = []
+    pass_fds: list[int] = []
+    command = [str(opencode_real), *sys.argv[1:]]
+
+    if net_mode == "host":
+        net_resolv_binds += [
+            "--ro-bind-try",
+            "/etc/resolv.conf",
+            "/etc/resolv.conf",
+            "--ro-bind-try",
+            "/run/systemd/resolve",
+            "/run/systemd/resolve",
+        ]
+
+    try:
+        if net_mode == "proxy":
+            proxy_dir = SANDBOX_ROOT / "proxy"
+            proxy_dir.mkdir(parents=True, exist_ok=True)
+            proxy_dir.chmod(0o700)
+            proxy_log_path = proxy_dir / f"{project_key}.log"
+
+            for _ in range(8):
+                proxy = SandboxProxy("127.0.0.1", 0, allow_hosts, proxy_log_path)
+                try:
+                    proxy.start()
+                except RuntimeError as exc:
+                    die(
+                        f"Nie udało się uruchomić proxy sieciowego: {exc} "
+                        f"(log: {proxy_log_path}){log_tail(proxy_log_path)}"
+                    )
+                if proxy.port != sandbox_port:
+                    break
+                proxy.stop()
+                proxy = None
+            else:
+                die("Nie udało się wybrać portu proxy sieciowego")
+            assert proxy is not None
+            pasta_port = proxy.port
+            proxy_url = f"http://127.0.0.1:{pasta_port}"
+
+            # pasta joins the sandbox's user+net namespace via the child PID;
+            # uid 0 in the rootless userns gives it CAP_SYS_ADMIN for setns.
+            # bwrap still drops all capabilities before execing opencode.
+            net_args += [
+                "--unshare-net",
+                "--unshare-user",
+                "--uid",
+                "0",
+                "--gid",
+                "0",
+            ]
+            extra_binds += ["--dir", "/run"]
+            proxy_env = [
+                "--setenv",
+                "HTTP_PROXY",
+                proxy_url,
+                "--setenv",
+                "HTTPS_PROXY",
+                proxy_url,
+                "--setenv",
+                "ALL_PROXY",
+                proxy_url,
+                "--setenv",
+                "http_proxy",
+                proxy_url,
+                "--setenv",
+                "https_proxy",
+                proxy_url,
+                "--setenv",
+                "all_proxy",
+                proxy_url,
+                "--setenv",
+                "NO_PROXY",
+                "127.0.0.1,localhost,::1",
+                "--setenv",
+                "no_proxy",
+                "127.0.0.1,localhost,::1",
+            ]
+
+            status_r, status_w = os.pipe()
+            status_args = ["--json-status-fd", str(status_w)]
+            pass_fds.append(status_w)
+            go_name = f".net-sync-{os.getpid()}-{time.time_ns()}"
+            go_host = sandbox_state_dir / go_name
+            go_inside = STATE_DIR / go_name
+            pasta_pidfile = proxy_dir / f"{project_key}-{os.getpid()}.pasta.pid"
+            pasta_log = proxy_dir / f"{project_key}.pasta.log"
+            command = [
+                "/bin/sh",
+                "-c",
+                NET_SYNC_WAIT,
+                "_",
+                str(go_inside),
+                str(opencode_real),
+                *sys.argv[1:],
+            ]
+        elif net_mode == "offline":
+            net_args += ["--unshare-net"]
+
+        seccomp_file = open_seccomp_filter()
+        seccomp_args: list[str] = []
+        if seccomp_file is not None:
+            seccomp_fd = seccomp_file.fileno()
+            seccomp_args = ["--seccomp", str(seccomp_fd)]
+            pass_fds.append(seccomp_fd)
+
+        env_args = [
+            "--setenv",
+            "PATH",
+            sandbox_path,
+            "--setenv",
+            "SDKMAN_DIR",
+            str(sdkman_dir),
+            "--setenv",
+            "JAVA_HOME",
+            str(java_home),
+            *proxy_env,
+        ]
+
+        bwrap_args = [
+            "bwrap",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            str(HOME),
+            "--bind",
+            str(project_dir),
+            str(project_dir),
+            "--ro-bind",
+            str(CONFIG_DIR),
+            str(CONFIG_DIR),
+            "--bind",
+            str(SHARE_DIR),
+            str(SHARE_DIR),
+            "--bind",
+            str(sandbox_state_dir),
+            str(STATE_DIR),
+            "--bind",
+            str(CACHE_DIR),
+            str(CACHE_DIR),
+            *net_resolv_binds,
+            "--ro-bind-try",
+            "/etc/nsswitch.conf",
+            "/etc/nsswitch.conf",
+            "--ro-bind-try",
+            "/etc/hosts",
+            "/etc/hosts",
+            "--ro-bind-try",
+            "/etc/ssl",
+            "/etc/ssl",
+            "--ro-bind-try",
+            "/etc/ca-certificates",
+            "/etc/ca-certificates",
+            *extra_binds,
+            "--chdir",
+            str(project_dir),
+            *env_args,
+            *net_args,
+            *seccomp_args,
+            *status_args,
+            "--unshare-pid",
+            "--die-with-parent",
+            "--new-session",
+            *command,
+        ]
+        if net_mode == "proxy":
+            assert pasta_bin is not None
+            assert go_host is not None
+            assert pasta_pidfile is not None
+            assert pasta_log is not None
+            sr, sw = status_r, status_w
+            status_r = status_w = -1
+            return run_bwrap_proxy(
+                bwrap_args,
+                pass_fds,
+                sr,
+                sw,
+                pasta_bin=pasta_bin,
+                pasta_pidfile=pasta_pidfile,
+                pasta_log=pasta_log,
+                go_host=go_host,
+                local_port=pasta_port,
+            )
+        return run_bwrap(bwrap_args, pass_fds)
+    finally:
+        if proxy is not None:
+            proxy.stop()
+        if seccomp_file is not None:
+            seccomp_file.close()
+        if status_r >= 0:
+            try:
+                os.close(status_r)
+            except OSError:
+                pass
+        if status_w >= 0:
+            try:
+                os.close(status_w)
+            except OSError:
+                pass
+        if go_host is not None:
+            try:
+                go_host.unlink()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
