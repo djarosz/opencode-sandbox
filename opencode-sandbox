@@ -6,11 +6,28 @@ Environment variables:
       Home directory used to locate config, data, cache and state paths.
   OPENCODE_SANDBOX_NET
       Network isolation mode:
-        proxy   - no external network in the sandbox; pasta (splice-only)
-                  forwards only the loopback TCP port of the host-side
-                  CONNECT proxy with a host allowlist (default)
+        proxy   - the sandbox gets no direct external network; a userspace
+                  network helper connects it to a host-side CONNECT proxy
+                  with a host allowlist (default). The helper's isolation
+                  limits differ (see OPENCODE_SANDBOX_NET_BACKEND)
         offline - no network in the sandbox and no proxy (loopback only)
         host    - legacy behavior, shared network with the host
+  OPENCODE_SANDBOX_NET_BACKEND
+      Userspace network helper for proxy mode:
+        auto         - require pasta, fail closed if it is missing (default)
+        pasta        - require pasta (passt package)
+        slirp4netns  - opt in to slirp4netns (slirp4netns package)
+      Selection is by binary presence on PATH only: an installed-but-broken
+      pasta is reported as a startup failure, it does not fall back.
+      pasta is splice-only and forwards just the proxy's loopback port, so its
+      egress is limited to the proxy. slirp4netns is a weaker, opt-in fallback:
+      it NATs the sandbox onto the host, so the sandbox reaches the host
+      loopback (127.0.0.1) at 10.0.2.2 and, through NAT, the public internet,
+      neither of which OPENCODE_SANDBOX_ALLOW_HOSTS constrains. When slirp4netns
+      is selected and nft and nsenter are installed, the launcher installs an
+      nftables output filter in the sandbox netns that permits only the proxy
+      port (the workload cannot remove it). Without nft/nsenter the fallback
+      runs unfiltered.
   OPENCODE_SANDBOX_KEY
       Override the per-project key used for the sandbox state directory.
       Default: first 16 hex chars of sha256(project directory path).
@@ -62,6 +79,12 @@ SHARE_DIR at a scratch tree when running untrusted projects.
 OPENCODE_SANDBOX_SECCOMP=0 removes syscall filtering (defense in depth); the
 read-only binds still hold because bwrap starts the workload without any
 capabilities, which the E2E suite pins.
+
+The slirp4netns proxy backend (see OPENCODE_SANDBOX_NET_BACKEND) is opt-in and
+weaker than pasta: the sandbox reaches host loopback and the internet via NAT,
+so its egress is not limited to the allowlisted proxy unless an nftables egress
+filter is installed (done automatically when nft and nsenter are available).
+Prefer pasta and select slirp4netns only when you accept that.
 """
 
 from __future__ import annotations
@@ -111,6 +134,20 @@ DEFAULT_ALLOW_HOSTS = (
     "api.perplexity.ai api.tavily.com agent.tinyfish.ai api.anthropic.com"
 )
 PROXY_PORT = 443
+
+# Network helpers usable as the proxy-mode transport. "auto" requires pasta
+# (splice-only, forwards just the proxy port); slirp4netns is opt-in only.
+# Selection looks at PATH only; a broken helper fails at startup.
+NET_BACKENDS = ("auto", "pasta", "slirp4netns")
+# slirp4netns requires a TAP name and exposes the host loopback to the sandbox
+# at 10.0.2.2 (its default vhost); that address is where the proxy is reached.
+SLIRP_TAPNAME = "tap0"
+SLIRP_PROXY_HOST = "10.0.2.2"
+SLIRP_MTU = 65520
+# nftables table installed in the sandbox netns to lock egress to the proxy.
+SLIRP_NFT_TABLE = "opencode_sandbox"
+# Seconds to wait for the network helper to report readiness.
+NET_READY_TIMEOUT = 5.0
 
 MAX_HEADER = 32768
 HANDSHAKE_TIMEOUT = 10.0
@@ -564,6 +601,110 @@ def tunnel_idle_timeout() -> float:
     return value
 
 
+def select_net_backend() -> tuple[str, str]:
+    """Pick the proxy-mode network helper: ``(name, binary_path)``.
+
+    OPENCODE_SANDBOX_NET_BACKEND pins one helper; ``auto`` (the default)
+    requires pasta and fails closed, pointing at the slirp4netns opt-in. The
+    weaker slirp4netns helper is never selected implicitly.
+    """
+    requested = os.environ.get("OPENCODE_SANDBOX_NET_BACKEND", "auto")
+    if requested not in NET_BACKENDS:
+        die(
+            f"invalid OPENCODE_SANDBOX_NET_BACKEND: {requested} "
+            "(auto|pasta|slirp4netns)"
+        )
+    packages = {"pasta": "passt package", "slirp4netns": "slirp4netns package"}
+    if requested == "auto":
+        found = shutil.which("pasta")
+        if found:
+            return "pasta", found
+        die(
+            "pasta not found in PATH (passt package). Install passt, or opt in "
+            "to the weaker slirp4netns fallback with "
+            "OPENCODE_SANDBOX_NET_BACKEND=slirp4netns (it exposes host "
+            "loopback at 10.0.2.2, and without nft+nsenter, full NAT egress)"
+        )
+    found = shutil.which(requested)
+    if found:
+        return requested, found
+    die(f"{requested} not found in PATH ({packages[requested]})")
+
+
+def slirp_filter_tools() -> tuple[str, str] | None:
+    """``(nsenter, nft)`` when the slirp4netns egress filter can be applied."""
+    nsenter = shutil.which("nsenter")
+    nft = shutil.which("nft")
+    if nsenter and nft:
+        return nsenter, nft
+    return None
+
+
+def build_slirp_egress_rules(proxy_port: int) -> str:
+    """nftables ruleset restricting the sandbox netns output to the proxy port.
+
+    ``inet`` covers IPv4 and IPv6: the accept rule is IPv4-only (``ip daddr``),
+    so any IPv6 egress falls through to the drop policy. slirp4netns is started
+    without ``-6`` today (no global IPv6), so this is defense in depth.
+    """
+    return (
+        f"table inet {SLIRP_NFT_TABLE} {{\n"
+        "  chain out {\n"
+        "    type filter hook output priority 0; policy drop;\n"
+        '    oifname "lo" accept\n'
+        f"    ip daddr {SLIRP_PROXY_HOST} tcp dport {proxy_port} accept\n"
+        "  }\n"
+        "}\n"
+    )
+
+
+def install_slirp_egress_filter(
+    child_pid: int, proxy_port: int, tools: tuple[str, str] | None
+) -> None:
+    """Drop all sandbox netns egress except the proxy port.
+
+    ``tools`` is the resolved ``(nsenter, nft)`` pair (None disables filtering).
+    The filter runs in the sandbox network namespace and is applied by a helper
+    that joins the sandbox user+net namespaces (as slirp4netns does). The
+    workload cannot remove it: bwrap empties its capability bounding set and
+    the seccomp filter denies unshare/setns. Dies if the filter cannot be
+    installed.
+    """
+    if tools is None:
+        return
+    nsenter, nft = tools
+    try:
+        result = subprocess.run(
+            [
+                nsenter,
+                "-t",
+                str(child_pid),
+                "-U",
+                "-n",
+                "--preserve-credentials",
+                nft,
+                "-f",
+                "-",
+            ],
+            input=build_slirp_egress_rules(proxy_port),
+            text=True,
+            capture_output=True,
+            timeout=NET_READY_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        die(
+            "timed out installing the slirp4netns egress filter "
+            "(use the pasta backend instead, or OPENCODE_SANDBOX_NET=offline)"
+        )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        suffix = f": {detail}" if detail else ""
+        die(
+            f"failed to install the slirp4netns egress filter{suffix} "
+            "(use the pasta backend instead, or OPENCODE_SANDBOX_NET=offline)"
+        )
+
+
 def rotate_proxy_log(path: Path) -> None:
     """Drop an oversized proxy log; rotation happens on launcher start."""
     try:
@@ -960,19 +1101,19 @@ def wait_bwrap_process(proc: subprocess.Popen[bytes]) -> int:
 
 def wait_bwrap_supervised(
     proc: subprocess.Popen[bytes],
-    pasta_proc: subprocess.Popen[bytes],
-    pasta_log: Path | None = None,
+    net_proc: subprocess.Popen[bytes],
+    net_log: Path | None = None,
 ) -> int:
-    """Wait for bwrap while watching the pasta process it depends on."""
+    """Wait for bwrap while watching the network helper it depends on."""
     while True:
         try:
             returncode = proc.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
-            if pasta_proc.poll() is not None:
+            if net_proc.poll() is not None:
                 terminate_process(proc)
                 die(
-                    f"pasta exited with code {pasta_proc.returncode} "
-                    f"while the sandbox was running{log_tail(pasta_log)}"
+                    f"network helper exited with code {net_proc.returncode} "
+                    f"while the sandbox was running{log_tail(net_log)}"
                 )
             continue
         except BaseException:
@@ -1020,24 +1161,106 @@ def log_tail(path: Path | None, count: int = 5) -> str:
     return "\n" + "\n".join(lines) if lines else ""
 
 
+def build_pasta_command(
+    pasta_bin: str,
+    child_pid: int,
+    local_port: int,
+    pidfile: Path,
+    log_path: Path,
+) -> list[str]:
+    """pasta argv: splice the proxy's loopback port into the sandbox netns."""
+    return [
+        pasta_bin,
+        "--foreground",
+        "--splice-only",
+        "-4",
+        "-T",
+        f"{local_port}:127.0.0.1/{local_port}",
+        "-t",
+        "none",
+        "-u",
+        "none",
+        "-U",
+        "none",
+        "--no-udp",
+        "--no-icmp",
+        "--no-dhcp",
+        "--no-dhcpv6",
+        "--no-ndp",
+        "--no-ra",
+        "--no-map-gw",
+        "--pid",
+        str(pidfile),
+        "--log-file",
+        str(log_path),
+        str(child_pid),
+    ]
+
+
+def build_slirp_command(
+    slirp_bin: str, child_pid: int, ready_fd: int, exit_fd: int
+) -> list[str]:
+    """slirp4netns argv: configure the netns and report readiness on ready_fd.
+
+    Host loopback is deliberately NOT disabled (no ``--disable-host-loopback``)
+    so the sandbox can reach the host-side proxy at SLIRP_PROXY_HOST.
+    ``--exit-fd`` makes the helper exit when the launcher closes its end (the
+    launcher keeps it open until it exits, SIGKILL included), so the helper
+    cannot outlive the run.
+    """
+    return [
+        slirp_bin,
+        "--configure",
+        f"--mtu={SLIRP_MTU}",
+        "--netns-type=pid",
+        "--ready-fd",
+        str(ready_fd),
+        "--exit-fd",
+        str(exit_fd),
+        str(child_pid),
+        SLIRP_TAPNAME,
+    ]
+
+
+def wait_pasta_ready(
+    proc: subprocess.Popen[bytes], pidfile: Path, timeout: float = NET_READY_TIMEOUT
+) -> bool:
+    """True once pasta has written its pidfile (or False on exit/timeout)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            if pidfile.read_text(encoding="utf-8").strip():
+                return True
+        except OSError:
+            pass
+        time.sleep(0.02)
+    return False
+
+
 def run_bwrap_proxy(
     bwrap_args: list[str],
     pass_fds: list[int],
     status_r: int,
     status_w: int,
     *,
-    pasta_bin: str,
-    pasta_pidfile: Path,
-    pasta_log: Path,
+    backend: str,
+    net_bin: str,
+    net_pidfile: Path | None,
+    net_log: Path,
     go_host: Path,
     local_port: int,
+    filter_tools: tuple[str, str] | None = None,
 ) -> int:
     proc: subprocess.Popen[bytes] | None = None
-    pasta_proc: subprocess.Popen[bytes] | None = None
+    net_proc: subprocess.Popen[bytes] | None = None
     try:
         # Drop leftovers from a previous run before the sandbox can observe them;
         # a stale handshake file would let opencode start without a network.
-        for stale in (pasta_pidfile, pasta_log, go_host):
+        for stale in (net_pidfile, net_log, go_host):
+            if stale is None:
+                continue
             try:
                 stale.unlink()
             except FileNotFoundError:
@@ -1061,65 +1284,32 @@ def run_bwrap_proxy(
         except (KeyError, TypeError, json.JSONDecodeError):
             die(f"invalid bwrap status: {line.strip()!r}")
 
-        pasta_cmd = [
-            pasta_bin,
-            "--foreground",
-            "--splice-only",
-            "-4",
-            "-T",
-            f"{local_port}:127.0.0.1/{local_port}",
-            "-t",
-            "none",
-            "-u",
-            "none",
-            "-U",
-            "none",
-            "--no-udp",
-            "--no-icmp",
-            "--no-dhcp",
-            "--no-dhcpv6",
-            "--no-ndp",
-            "--no-ra",
-            "--no-map-gw",
-            "--pid",
-            str(pasta_pidfile),
-            "--log-file",
-            str(pasta_log),
-            str(child_pid),
-        ]
-        pasta_proc = subprocess.Popen(
-            pasta_cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        deadline = time.monotonic() + 5.0
-        ready = False
-        while time.monotonic() < deadline:
-            if pasta_proc.poll() is not None:
-                break
-            try:
-                if pasta_pidfile.read_text(encoding="utf-8").strip():
-                    ready = True
-                    break
-            except OSError:
-                pass
-            time.sleep(0.02)
-
-        if not ready or pasta_proc.poll() is not None:
-            detail = (
-                f"pasta exited with code {pasta_proc.returncode}"
-                if pasta_proc.poll() is not None
-                else "timed out waiting for pasta readiness"
+        if backend == "slirp4netns":
+            net_proc = _start_slirp(net_bin, child_pid, net_log)
+            # Lock the sandbox netns to the proxy port before the workload runs
+            # (the go file is written below); no-op when tools is None.
+            install_slirp_egress_filter(child_pid, local_port, filter_tools)
+        else:
+            if net_pidfile is None:
+                die("internal error: incomplete pasta configuration")
+            net_proc = _start_pasta(
+                net_bin, child_pid, local_port, net_pidfile, net_log
             )
-            die(
-                f"failed to configure the network through pasta: {detail} "
-                f"(log: {pasta_log}){log_tail(pasta_log)}"
-            )
+            # Re-check poll(): pasta may exit right after writing its pidfile.
+            ready = wait_pasta_ready(net_proc, net_pidfile)
+            if not ready or net_proc.poll() is not None:
+                detail = (
+                    f"pasta exited with code {net_proc.returncode}"
+                    if net_proc.poll() is not None
+                    else "timed out waiting for pasta readiness"
+                )
+                die(
+                    f"failed to configure the network through pasta: {detail} "
+                    f"(log: {net_log}){log_tail(net_log)}"
+                )
 
         write_file_nofollow(go_host, "go\n")
-        return wait_bwrap_supervised(proc, pasta_proc, pasta_log)
+        return wait_bwrap_supervised(proc, net_proc, net_log)
     finally:
         if status_r >= 0:
             try:
@@ -1131,15 +1321,107 @@ def run_bwrap_proxy(
                 os.close(status_w)
             except OSError:
                 pass
-        if pasta_proc is not None:
-            terminate_process(pasta_proc)
+        if net_proc is not None:
+            terminate_process(net_proc)
         if proc is not None and proc.poll() is None:
             terminate_process(proc)
-        for path in (go_host, pasta_pidfile):
+        for path in (go_host, net_pidfile):
+            if path is None:
+                continue
             try:
                 path.unlink()
             except OSError:
                 pass
+
+
+def _start_pasta(
+    pasta_bin: str,
+    child_pid: int,
+    local_port: int,
+    pidfile: Path,
+    log_path: Path,
+) -> subprocess.Popen[bytes]:
+    pasta_cmd = build_pasta_command(pasta_bin, child_pid, local_port, pidfile, log_path)
+    return subprocess.Popen(
+        pasta_cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _start_slirp(
+    slirp_bin: str, child_pid: int, log_path: Path
+) -> subprocess.Popen[bytes]:
+    """Start slirp4netns and wait until it reports the netns is configured."""
+    ready_r, ready_w = os.pipe()
+    # exit_w is intentionally kept open by the launcher (see build_slirp_command):
+    # closing it — on normal exit or SIGKILL — makes slirp4netns stop.
+    try:
+        exit_r, exit_w = os.pipe()
+    except OSError:
+        os.close(ready_r)
+        os.close(ready_w)
+        raise
+    try:
+        log_fd = os.open(
+            log_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError as exc:
+        os.close(ready_r)
+        os.close(ready_w)
+        os.close(exit_r)
+        os.close(exit_w)
+        die(f"cannot open slirp4netns log {log_path}: {exc}")
+    try:
+        slirp_cmd = build_slirp_command(slirp_bin, child_pid, ready_w, exit_r)
+        net_proc = subprocess.Popen(
+            slirp_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fd,
+            stderr=log_fd,
+            pass_fds=(ready_w, exit_r),
+        )
+    except OSError as exc:
+        os.close(ready_r)
+        os.close(exit_w)
+        die(f"failed to start slirp4netns: {exc}")
+    finally:
+        os.close(ready_w)
+        os.close(exit_r)
+        os.close(log_fd)
+    try:
+        line = read_status_line(ready_r, NET_READY_TIMEOUT)
+    except BaseException:
+        # Do not orphan a helper that may still hold the sandbox netns.
+        terminate_process(net_proc)
+        raise
+    finally:
+        os.close(ready_r)
+    if line is None:
+        terminate_process(net_proc)
+        die(
+            f"timed out waiting for slirp4netns readiness "
+            f"(log: {log_path}){log_tail(log_path)}"
+        )
+    if line.strip() != "1":
+        # poll() before terminating so the exit code is slirp4netns's own.
+        code = net_proc.poll()
+        terminate_process(net_proc)
+        die(
+            f"failed to configure the network through slirp4netns "
+            f"(exit code {code}, log: {log_path}){log_tail(log_path)}"
+        )
+    if net_proc.poll() is not None:
+        # It signalled readiness but died before the sandbox could use it.
+        die(
+            f"slirp4netns exited after readiness "
+            f"(exit code {net_proc.returncode}, log: {log_path})"
+            f"{log_tail(log_path)}"
+        )
+    return net_proc
 
 
 def main() -> int:
@@ -1161,9 +1443,32 @@ def main() -> int:
         die("OPENCODE_SANDBOX_ALLOW_HOSTS must not be empty in proxy mode")
     extra_env_names = extra_passthrough_names()
 
-    pasta_bin = shutil.which("pasta") if net_mode == "proxy" else None
-    if net_mode == "proxy" and not pasta_bin:
-        die("pasta not found in PATH (passt package)")
+    net_backend = ""
+    net_bin = ""
+    net_filter_tools: tuple[str, str] | None = None
+    if net_mode == "proxy":
+        net_backend, net_bin = select_net_backend()
+        if net_backend == "slirp4netns":
+            # Resolve once so the warning matches what is actually applied.
+            net_filter_tools = slirp_filter_tools()
+            if net_filter_tools is not None:
+                print(
+                    "warning: using the slirp4netns network backend; an "
+                    "nftables egress filter locks the sandbox to the proxy "
+                    "port (its egress is not limited to the proxy allowlist "
+                    "otherwise). Install passt for the splice-only backend.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "warning: using the slirp4netns network backend without "
+                    "nft/nsenter; the sandbox gets full NAT egress to the "
+                    "internet plus host loopback at 10.0.2.2, so "
+                    "OPENCODE_SANDBOX_ALLOW_HOSTS does not constrain direct "
+                    "connections (it only gates traffic through the CONNECT "
+                    "proxy). Install passt, or nft and nsenter to lock egress.",
+                    file=sys.stderr,
+                )
 
     for directory in (
         CONFIG_DIR,
@@ -1267,9 +1572,9 @@ def main() -> int:
     status_r = -1
     status_w = -1
     go_host: Path | None = None
-    pasta_pidfile: Path | None = None
-    pasta_log: Path | None = None
-    pasta_port = 0
+    net_pidfile: Path | None = None
+    net_log: Path | None = None
+    proxy_port = 0
     status_args: list[str] = []
     pass_fds: list[int] = []
     command = [str(opencode_real), *sys.argv[1:]]
@@ -1291,7 +1596,9 @@ def main() -> int:
             proxy_dir.chmod(0o700)
             proxy_log_path = proxy_dir / f"{project_key}.log"
             rotate_proxy_log(proxy_log_path)
-            sweep_stale_files(proxy_dir, ("*.pasta.pid", "*.pasta.log"))
+            sweep_stale_files(
+                proxy_dir, ("*.pasta.pid", "*.pasta.log", "*.slirp.log")
+            )
 
             proxy = None
             for _ in range(8):
@@ -1309,13 +1616,18 @@ def main() -> int:
                 candidate.stop()
             if proxy is None:
                 die("could not allocate a distinct proxy port")
-            pasta_port = proxy.port
-            proxy_url = f"http://127.0.0.1:{pasta_port}"
+            proxy_port = proxy.port
+            # slirp4netns reaches the host loopback at 10.0.2.2; pasta
+            # forwards it 1:1 to the sandbox's own 127.0.0.1.
+            proxy_host = (
+                SLIRP_PROXY_HOST if net_backend == "slirp4netns" else "127.0.0.1"
+            )
+            proxy_url = f"http://{proxy_host}:{proxy_port}"
 
-            # pasta joins the sandbox's user+net namespace via the child PID;
-            # uid 0 in the rootless userns gives it CAP_SYS_ADMIN for setns.
-            # This bwrap invocation adds no capabilities for the sandboxed
-            # process itself (no --cap-add, no --privileged).
+            # The helper joins the sandbox's user+net namespace via the child
+            # PID; uid 0 in the rootless userns gives it CAP_SYS_ADMIN for
+            # setns. This bwrap invocation adds no capabilities for the
+            # sandboxed process itself (no --cap-add, no --privileged).
             net_args += [
                 "--unshare-net",
                 "--unshare-user",
@@ -1358,8 +1670,11 @@ def main() -> int:
             go_name = f".net-sync-{os.getpid()}-{time.time_ns()}"
             go_host = sandbox_state_dir / go_name
             go_inside = STATE_DIR / go_name
-            pasta_pidfile = proxy_dir / f"{project_key}-{os.getpid()}.pasta.pid"
-            pasta_log = proxy_dir / f"{project_key}-{os.getpid()}.pasta.log"
+            if net_backend == "slirp4netns":
+                net_log = proxy_dir / f"{project_key}-{os.getpid()}.slirp.log"
+            else:
+                net_pidfile = proxy_dir / f"{project_key}-{os.getpid()}.pasta.pid"
+                net_log = proxy_dir / f"{project_key}-{os.getpid()}.pasta.log"
             command = [
                 "/bin/sh",
                 "-c",
@@ -1464,13 +1779,10 @@ def main() -> int:
             *command,
         ]
         if net_mode == "proxy":
-            if (
-                pasta_bin is None
-                or go_host is None
-                or pasta_pidfile is None
-                or pasta_log is None
-            ):
+            if not net_bin or go_host is None or net_log is None:
                 die("internal error: incomplete proxy configuration")
+            if net_backend == "pasta" and net_pidfile is None:
+                die("internal error: incomplete pasta configuration")
             sr, sw = status_r, status_w
             status_r = status_w = -1
             # run_bwrap_proxy owns the handles and the net-sync file from here.
@@ -1479,11 +1791,13 @@ def main() -> int:
                 pass_fds,
                 sr,
                 sw,
-                pasta_bin=pasta_bin,
-                pasta_pidfile=pasta_pidfile,
-                pasta_log=pasta_log,
+                backend=net_backend,
+                net_bin=net_bin,
+                net_pidfile=net_pidfile,
+                net_log=net_log,
                 go_host=go_host,
-                local_port=pasta_port,
+                local_port=proxy_port,
+                filter_tools=net_filter_tools,
             )
         return run_bwrap(bwrap_args, pass_fds)
     finally:
