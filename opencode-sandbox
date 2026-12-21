@@ -41,6 +41,12 @@ Environment variables:
       Supports exact hosts and wildcard subdomains ("*.example.com").
       Default: DEFAULT_ALLOW_HOSTS (OpenRouter, models.dev, Ollama Cloud,
       OpenCode models, and OpenCode web search providers).
+  OPENCODE_SANDBOX_REMOTE_PAIR
+      Set to "1", "true", "yes" or "on" to let `opencode pair --remote` work
+      inside the sandbox. It gives the sandbox a writable copy of CONFIG_DIR
+      (so service.json can be persisted) and adds REMOTE_PAIR_ALLOW_HOSTS to
+      the proxy allowlist. Default off; this exposes the sandbox's own server
+      to the internet and lets the sandbox modify a copy of your config tree.
   OPENCODE_SANDBOX_SECCOMP
       Set to "0" to disable the extra seccomp filter (enabled by default).
   OPENCODE_SANDBOX_PASS_ENV
@@ -103,6 +109,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -134,6 +141,14 @@ DEFAULT_ALLOW_HOSTS = (
     "api.perplexity.ai api.tavily.com agent.tinyfish.ai api.anthropic.com"
 )
 PROXY_PORT = 443
+
+# Opt-in `opencode pair --remote` support. When OPENCODE_SANDBOX_REMOTE_PAIR is
+# truthy the sandbox gets a writable copy of CONFIG_DIR and these extra hosts
+# are added to the proxy allowlist (the OpenTunnel relay/control plane).
+REMOTE_PAIR_TRUTHY = frozenset({"1", "true", "yes", "on"})
+REMOTE_PAIR_ALLOW_HOSTS = (
+    "opentunnel.xyz *.opentunnel.xyz *.anomalyco.workers.dev"
+)
 
 # Network helpers usable as the proxy-mode transport. "auto" requires pasta
 # (splice-only, forwards just the proxy port); slirp4netns is opt-in only.
@@ -1424,6 +1439,162 @@ def _start_slirp(
     return net_proc
 
 
+def remote_pair_enabled() -> bool:
+    """True when OPENCODE_SANDBOX_REMOTE_PAIR opts into in-sandbox --remote."""
+    raw = os.environ.get("OPENCODE_SANDBOX_REMOTE_PAIR", "")
+    return raw.strip().lower() in REMOTE_PAIR_TRUTHY
+
+
+def extend_allow_hosts(allow_hosts: list[str]) -> None:
+    """Append the remote-pair hosts to a proxy allowlist (in place, deduped)."""
+    for pattern in split_patterns(REMOTE_PAIR_ALLOW_HOSTS):
+        if pattern not in allow_hosts:
+            allow_hosts.append(pattern)
+
+
+def remove_path(path: Path) -> None:
+    """Remove ``path`` without ever following a symlink at that component."""
+    if path.is_symlink() or not path.exists():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def copy_file_nofollow(src: Path, dest: Path) -> None:
+    """Copy a regular file, creating ``dest`` with O_NOFOLLOW|O_EXCL.
+
+    Unlike ``shutil.copy2``, the destination is created exclusively and never
+    follows a symlink planted at ``dest``; the source mode is preserved.
+    """
+    mode = stat.S_IMODE(os.stat(src).st_mode)
+    with open(src, "rb") as source:
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        try:
+            with os.fdopen(fd, "wb") as target:
+                os.fchmod(fd, mode)
+                shutil.copyfileobj(source, target)
+        except BaseException:
+            # Remove a truncated destination (e.g. ENOSPC mid-copy) and any
+            # planted symlink, then let the caller skip this entry.
+            try:
+                os.unlink(dest)
+            except OSError:
+                pass
+            raise
+
+
+def copy_config_tree(src: Path, dest: Path, skip: frozenset[str] = frozenset()) -> None:
+    """Copy the contents of ``src`` into the existing directory ``dest``.
+
+    Only regular files, directories and symlinks are copied; sockets/FIFOs/
+    device nodes are skipped (copying one could block or fail). Any per-entry
+    ``OSError`` (a vanished or unreadable entry) is skipped, so one stray file
+    does not abort the whole copy. ``skip`` names top-level entries to omit.
+    """
+    with os.scandir(src) as entries:
+        for entry in entries:
+            if entry.name in skip:
+                continue
+            target = dest / entry.name
+            try:
+                if entry.is_symlink():
+                    target.symlink_to(os.readlink(entry.path))
+                elif entry.is_dir(follow_symlinks=False):
+                    target.mkdir(mode=0o700)
+                    copy_config_tree(Path(entry.path), target)
+                elif entry.is_file(follow_symlinks=False):
+                    copy_file_nofollow(Path(entry.path), target)
+            except OSError:
+                continue
+
+
+def prepare_writable_config_dir(src: Path, dest: Path, sandbox_port: int) -> None:
+    """Populate ``dest`` with a loose copy of ``src`` and a fresh service.json.
+
+    ``dest`` is created fresh and must be a real directory: the sandbox can
+    write to the state dir, so a symlink planted there must not be followed
+    (which would chmod/overwrite arbitrary user files). ``dest`` should be
+    per-run so concurrent launches cannot collide. The copy gives the
+    sandboxed opencode a writable CONFIG_DIR without exposing host files: the
+    per-run service.json carries the sandbox-only password.
+    """
+    remove_path(dest)
+    os.mkdir(dest, 0o700)
+    # Tighten via a no-follow directory fd (os.chmod(follow_symlinks=False) is
+    # unsupported on Linux); O_NOFOLLOW refuses a symlink swapped in.
+    fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    # Never copy the host service credential; a fresh sandbox-only one is
+    # written below. Nested service.json files are copied as-is.
+    copy_config_tree(src, dest, skip=frozenset({"service.json"}))
+    write_sandbox_service_config(dest / "service.json", sandbox_port)
+
+
+def setup_remote_pair_config(src: Path, dest: Path, sandbox_port: int) -> list[str]:
+    """Prepare the writable config copy and return the CONFIG_DIR bind args."""
+    try:
+        prepare_writable_config_dir(src, dest, sandbox_port)
+    except OSError as exc:
+        # Do not leak a partially populated copy on the die() path.
+        shutil.rmtree(dest, ignore_errors=True)
+        die(f"cannot prepare the writable config dir: {exc}")
+    return ["--bind", str(dest), str(src)]
+
+
+def pid_is_alive(pid: int) -> bool:
+    """True while a process with ``pid`` exists (or cannot be probed)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def trailing_pid(name: str) -> int | None:
+    """The integer after the last ``-`` in ``name``, or None."""
+    _prefix, sep, tail = name.rpartition("-")
+    if sep and tail.isdigit():
+        return int(tail)
+    return None
+
+
+def sweep_stale_dirs(
+    directory: Path, pattern: str, max_age: float = STALE_MAX_AGE
+) -> None:
+    """Remove stale launcher directories matching ``pattern`` (crash debris).
+
+    A directory whose trailing ``-<pid>`` names a live process is left alone,
+    so a long-running session is never swept from under itself.
+    """
+    now = time.time()
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if (
+                not fnmatch.fnmatch(entry.name, pattern)
+                or not entry.is_dir()
+                or entry.is_symlink()
+            ):
+                continue
+            pid = trailing_pid(entry.name)
+            if pid is not None and pid != os.getpid() and pid_is_alive(pid):
+                continue
+            if now - entry.stat().st_mtime > max_age:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def main() -> int:
     project_dir = Path.cwd().resolve()
     project_key = project_key_from_env(project_dir)
@@ -1441,7 +1612,31 @@ def main() -> int:
     )
     if net_mode == "proxy" and not allow_hosts:
         die("OPENCODE_SANDBOX_ALLOW_HOSTS must not be empty in proxy mode")
+    remote_pair = remote_pair_enabled()
+    if remote_pair and net_mode == "proxy":
+        extend_allow_hosts(allow_hosts)
     extra_env_names = extra_passthrough_names()
+    if remote_pair:
+        if net_mode == "proxy":
+            reach = (
+                f"the proxy allowlist is extended with {REMOTE_PAIR_ALLOW_HOSTS}, "
+                "which can expose the sandbox server to the internet"
+            )
+        elif net_mode == "host":
+            reach = (
+                "it shares the host network, which can expose the sandbox server "
+                "to the internet"
+            )
+        else:
+            reach = (
+                "but offline mode has no network, so `opencode pair --remote` "
+                "cannot reach the relay"
+            )
+        print(
+            "warning: OPENCODE_SANDBOX_REMOTE_PAIR is enabled; the sandbox gets "
+            f"a writable copy of the config directory and {reach}.",
+            file=sys.stderr,
+        )
 
     net_backend = ""
     net_bin = ""
@@ -1488,6 +1683,7 @@ def main() -> int:
     # shared config written by older versions of this script.
     sweep_stale_files(sandbox_state_dir, ("service-config.json",), max_age=0.0)
     sweep_stale_files(sandbox_state_dir, ("service-config-*.json", ".net-sync-*"))
+    sweep_stale_dirs(sandbox_state_dir, "config-*")
 
     opencode_bin = shutil.which("opencode")
     if not opencode_bin:
@@ -1518,26 +1714,34 @@ def main() -> int:
 
     service_mountpoint = CONFIG_DIR / "service.json"
     created_mountpoint = False
-    if not service_mountpoint.exists():
-        # bwrap needs the mountpoint to exist on the read-only CONFIG_DIR bind.
-        try:
-            fd = os.open(
-                service_mountpoint, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600
-            )
-            os.close(fd)
-            created_mountpoint = True
-        except OSError as exc:
-            die(f"cannot create {service_mountpoint} as a mountpoint: {exc}")
+    # Remote pairing needs a writable config directory; the default path keeps
+    # CONFIG_DIR read-only and overlays just service.json.
+    sandbox_config_dir: Path | None = (
+        sandbox_state_dir / f"config-{os.getpid()}" if remote_pair else None
+    )
+    if sandbox_config_dir is None:
+        if not service_mountpoint.exists():
+            # bwrap needs the mountpoint on the read-only CONFIG_DIR bind.
+            try:
+                fd = os.open(
+                    service_mountpoint,
+                    os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                    0o600,
+                )
+                os.close(fd)
+                created_mountpoint = True
+            except OSError as exc:
+                die(f"cannot create {service_mountpoint} as a mountpoint: {exc}")
 
-    try:
-        write_sandbox_service_config(sandbox_service_config, sandbox_port)
-    except OSError as exc:
-        die(f"cannot write {sandbox_service_config}: {exc}")
-    extra_binds += [
-        "--bind",
-        str(sandbox_service_config),
-        str(service_mountpoint),
-    ]
+        try:
+            write_sandbox_service_config(sandbox_service_config, sandbox_port)
+        except OSError as exc:
+            die(f"cannot write {sandbox_service_config}: {exc}")
+        extra_binds += [
+            "--bind",
+            str(sandbox_service_config),
+            str(service_mountpoint),
+        ]
 
     sdkman_dir = Path(os.environ.get("SDKMAN_DIR") or HOME / ".sdkman")
     java_home_env = os.environ.get("JAVA_HOME")
@@ -1555,6 +1759,14 @@ def main() -> int:
             write_sdk_shim(sandbox_bin / "sdk")
         except OSError as exc:
             die(f"cannot write {sandbox_bin / 'sdk'}: {exc}")
+
+    # Bind CONFIG_DIR read-only by default; a writable copy when pairing
+    # remotely, populated after the sdk shim above so the copy includes it.
+    config_bind = ["--ro-bind", str(CONFIG_DIR), str(CONFIG_DIR)]
+    if sandbox_config_dir is not None:
+        config_bind = setup_remote_pair_config(
+            CONFIG_DIR, sandbox_config_dir, sandbox_port
+        )
 
     path_entries = SANDBOX_PATH_BASE.split(":")
     if (java_home / "bin").is_dir():
@@ -1739,9 +1951,7 @@ def main() -> int:
             "--bind",
             str(project_dir),
             str(project_dir),
-            "--ro-bind",
-            str(CONFIG_DIR),
-            str(CONFIG_DIR),
+            *config_bind,
             "--bind",
             str(SHARE_DIR),
             str(SHARE_DIR),
@@ -1825,6 +2035,8 @@ def main() -> int:
                     service_mountpoint.unlink()
             except OSError:
                 pass
+        if sandbox_config_dir is not None:
+            shutil.rmtree(sandbox_config_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

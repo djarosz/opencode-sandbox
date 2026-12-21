@@ -1,0 +1,2262 @@
+#!/usr/bin/env python3
+"""Behavioural test harness for ../opencode-sandbox.
+
+The harness drives the real script two ways:
+
+* in-process, by loading the script as a module and calling its functions
+  (allowlist matching, seccomp filter encoding, proxy, fd/process helpers,
+  file writers) - fast, no sandbox needed;
+* black-box, by executing the script and asserting on exit codes and stderr,
+  plus opt-in end-to-end runs through real bwrap/pasta with a stub `opencode`.
+
+It never writes into the script's directory: every run gets a temporary HOME.
+
+Usage:
+    python3 -m unittest discover -s tests -v
+    python3 -m unittest discover -s tests -v -k Proxy          # subset
+    OPENCODE_SANDBOX_E2E=1 python3 -m unittest discover -s tests -v
+
+Every test pins current, intentional behaviour; add ``expectedFailure`` only
+for a known defect that is tracked to be fixed (it then reports "unexpected
+success" once the fix lands).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.machinery
+import importlib.util
+import hashlib
+import io
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from collections.abc import Callable
+from contextlib import redirect_stderr
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parent.parent / "opencode-sandbox"
+E2E_ENABLED = os.environ.get("OPENCODE_SANDBOX_E2E") == "1"
+
+
+def load_sandbox_module():
+    """Import the extension-less script as a module without running main()."""
+    loader = importlib.machinery.SourceFileLoader("opencode_sandbox_under_test", str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+sandbox = load_sandbox_module()
+
+
+def seccomp_instructions(data: bytes) -> list[tuple[int, int, int, int]]:
+    return [struct.unpack_from("<HBBI", data, offset) for offset in range(0, len(data), 8)]
+
+
+def exchange(port: int, payload: bytes, idle_timeout: float = 5.0) -> bytes:
+    """Send payload to 127.0.0.1:port and read until the peer closes."""
+    chunks: list[bytes] = []
+    with socket.create_connection(("127.0.0.1", port), timeout=idle_timeout) as sock:
+        sock.settimeout(idle_timeout)
+        sock.sendall(payload)
+        while True:
+            try:
+                data = sock.recv(4096)
+            except ConnectionResetError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+    return b"".join(chunks)
+
+
+class ModuleImportTest(unittest.TestCase):
+    def test_script_is_executable_python(self) -> None:
+        self.assertTrue(SCRIPT.is_file(), f"missing {SCRIPT}")
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertTrue(source.startswith("#!/usr/bin/env python3\n"))
+        compile(source, str(SCRIPT), "exec")
+        self.assertTrue(os.access(SCRIPT, os.X_OK))
+
+    def test_import_has_no_side_effects(self) -> None:
+        self.assertEqual(sandbox.__name__, "opencode_sandbox_under_test")
+        self.assertTrue(hasattr(sandbox, "main"))
+        self.assertEqual(str(sandbox.HOME), os.environ.get("HOME") or str(Path.home()))
+
+    def test_default_allowlist_contains_expected_providers(self) -> None:
+        patterns = sandbox.split_patterns(sandbox.DEFAULT_ALLOW_HOSTS)
+        self.assertIn("openrouter.ai", patterns)
+        self.assertIn("models.dev", patterns)
+        self.assertIn("*.opencode.ai", patterns)
+        self.assertIn("mcp.exa.ai", patterns)
+
+
+class MatchesHostTest(unittest.TestCase):
+    patterns = ("openrouter.ai", "*.example.com", "*.ollama.com")
+
+    def test_matching(self) -> None:
+        cases = {
+            "openrouter.ai": True,
+            "OPENROUTER.AI": True,
+            "openrouter.ai.": True,
+            "openrouter.ai.evil.com": False,
+            "api.openrouter.ai": False,
+            "a.example.com": True,
+            "a.b.example.com": True,
+            "example.com": False,
+            "evilexample.com": False,
+            "example.com.evil.net": False,
+            "x.ollama.com": True,
+            "": False,
+        }
+        for host, expected in cases.items():
+            with self.subTest(host=host):
+                self.assertEqual(sandbox.matches_host(host, self.patterns), expected)
+
+    def test_empty_patterns_match_nothing(self) -> None:
+        self.assertFalse(sandbox.matches_host("openrouter.ai", ()))
+
+    def test_wildcard_pattern_needs_a_label(self) -> None:
+        # "*.example.com" must not match the bare apex domain.
+        self.assertFalse(sandbox.matches_host("example.com", ("*.example.com",)))
+
+
+class SplitPatternsTest(unittest.TestCase):
+    def test_separators(self) -> None:
+        cases = {
+            "a b": ["a", "b"],
+            "a,b": ["a", "b"],
+            "a, b": ["a", "b"],
+            "  a   b  ": ["a", "b"],
+            "a,,b": ["a", "b"],
+            "": [],
+            "   ": [],
+            ",": [],
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(sandbox.split_patterns(value), expected)
+
+
+class IsPublicIpTest(unittest.TestCase):
+    def test_classification(self) -> None:
+        cases = {
+            "1.1.1.1": True,
+            "8.8.8.8": True,
+            "2606:4700:4700::1111": True,
+            "127.0.0.1": False,
+            "10.1.2.3": False,
+            "172.16.0.1": False,
+            "192.168.1.1": False,
+            "169.254.169.254": False,
+            "224.0.0.1": False,
+            "255.255.255.255": False,
+            "0.0.0.0": False,
+            "::1": False,
+            "fe80::1": False,
+            "fd00::1": False,
+            "::ffff:8.8.8.8": True,
+            "::ffff:127.0.0.1": False,
+            "8.8.8.8%eth0": True,
+            "not-an-ip": False,
+            "": False,
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(sandbox.is_public_ip(value), expected)
+
+    def test_cgnat_range_is_rejected(self) -> None:
+        """M2: 100.64.0.0/10 (CGNAT/Tailscale) is rejected explicitly."""
+        self.assertFalse(sandbox.is_public_ip("100.64.0.1"))
+
+    def test_special_purpose_ranges_are_rejected(self) -> None:
+        for value in (
+            "192.0.0.9",  # IETF protocol assignments
+            "192.0.2.1",  # TEST-NET-1
+            "198.18.0.1",  # benchmarking
+            "198.51.100.1",  # TEST-NET-2
+            "203.0.113.1",  # TEST-NET-3
+            "240.0.0.1",  # reserved
+            "64:ff9b::808:808",  # NAT64
+            "64:ff9b:1::1",  # NAT64 local-use
+            "2001::1",  # Teredo
+            "2002::1",  # 6to4
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(sandbox.is_public_ip(value))
+
+class ProjectKeyTest(unittest.TestCase):
+    def test_default_key_is_derived_from_project_dir(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENCODE_SANDBOX_KEY", None)
+            key = sandbox.project_key_from_env(Path("/tmp/project"))
+        self.assertEqual(key, hashlib.sha256(b"/tmp/project").hexdigest()[:16])
+
+    def test_valid_keys_are_accepted(self) -> None:
+        for key in ("good-key_1.2", "a" * 64, "0abc"):
+            with self.subTest(key=key):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_KEY": key}, clear=False
+                ):
+                    self.assertEqual(
+                        sandbox.project_key_from_env(Path("/tmp/project")), key
+                    )
+
+    def test_invalid_keys_are_rejected(self) -> None:
+        for key in ("../x", "a/b", ".", "..", "-leading", "a" * 65, ""):
+            with self.subTest(key=key):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_KEY": key}, clear=False
+                ):
+                    with redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit):
+                            sandbox.project_key_from_env(Path("/tmp/project"))
+
+
+class SplitAuthorityTest(unittest.TestCase):
+    def test_valid(self) -> None:
+        cases = {
+            "example.com:443": ("example.com", 443),
+            "example.com:1": ("example.com", 1),
+            "[::1]:443": ("::1", 443),
+            "[2606:4700::1111]:443": ("2606:4700::1111", 443),
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(sandbox.split_authority(value), expected)
+
+    def test_invalid(self) -> None:
+        for value in ("example.com", "example.com:", ":443", "[::1]", "example.com:https", ""):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    sandbox.split_authority(value)
+
+    def test_empty_bracketed_host_is_yielded_but_never_matches(self) -> None:
+        # Current behaviour: "[]:443" is accepted with an empty host, which the
+        # allowlist check then refuses. Pinned for the refactor.
+        self.assertEqual(sandbox.split_authority("[]:443"), ("", 443))
+        self.assertFalse(sandbox.matches_host("", ("openrouter.ai",)))
+
+    def test_extra_colons_are_not_silently_dropped(self) -> None:
+        # Current behaviour: rpartition keeps the leading part as "host", which
+        # the allowlist then rejects. Pinned so a refactor cannot turn
+        # "a:b:443" into host "b".
+        host, port = sandbox.split_authority("a:b:443")
+        self.assertEqual((host, port), ("a:b", 443))
+        self.assertFalse(sandbox.matches_host(host, ("b",)))
+
+
+class BpfAssemblerTest(unittest.TestCase):
+    def test_forward_jump_is_resolved(self) -> None:
+        asm = sandbox.BpfAssembler()
+        asm.jeq(1, "target")
+        asm.ret(sandbox.SECCOMP_RET_KILL_PROCESS)
+        asm.label("target")
+        asm.ret(sandbox.SECCOMP_RET_ALLOW)
+        insns = seccomp_instructions(asm.emit())
+        self.assertEqual(len(insns), 3)
+        self.assertEqual(insns[0][1], 1)  # jt jumps over the KILL
+        self.assertEqual(insns[1][3], sandbox.SECCOMP_RET_KILL_PROCESS)
+        self.assertEqual(insns[2][3], sandbox.SECCOMP_RET_ALLOW)
+
+    def test_jump_beyond_255_raises(self) -> None:
+        asm = sandbox.BpfAssembler()
+        asm.jeq(1, "far")
+        for _ in range(300):
+            asm.ret(sandbox.SECCOMP_RET_ALLOW)
+        asm.label("far")
+        asm.ret(sandbox.SECCOMP_RET_ALLOW)
+        with self.assertRaises(ValueError):
+            asm.emit()
+
+    def test_emit_is_stable(self) -> None:
+        asm = sandbox.BpfAssembler()
+        asm.jeq(7, "hit")
+        asm.ret(sandbox.SECCOMP_RET_ALLOW)
+        asm.label("hit")
+        asm.ret(sandbox.SECCOMP_RET_ERRNO_EPERM)
+        first = asm.emit()
+        self.assertEqual(first, asm.emit())
+
+    def test_instruction_encoding_is_8_bytes(self) -> None:
+        asm = sandbox.BpfAssembler()
+        asm.ld(4)
+        asm.ret(sandbox.SECCOMP_RET_ALLOW)
+        data = asm.emit()
+        self.assertEqual(len(data), 16)
+        self.assertEqual(seccomp_instructions(data)[0], (sandbox.BPF_LD_ABS, 0, 0, 4))
+
+    def test_backward_jump_raises(self) -> None:
+        asm = sandbox.BpfAssembler()
+        asm.label("start")
+        asm.ret(sandbox.SECCOMP_RET_ALLOW)
+        asm.ja("start")
+        with self.assertRaises(ValueError):
+            asm.emit()
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "seccomp filter is Linux-only")
+class SeccompFilterTest(unittest.TestCase):
+    def setUp(self) -> None:
+        machine = os.uname().machine.lower()
+        if machine not in ("x86_64", "amd64", "aarch64", "arm64", "riscv64"):
+            self.skipTest(f"unsupported architecture {machine}")
+        self.data = sandbox.build_seccomp_filter()
+        self.assertIsNotNone(self.data)
+
+    def test_returns_bytes(self) -> None:
+        assert self.data is not None
+        self.assertEqual(len(self.data) % 8, 0)
+        self.assertGreater(len(self.data), 32)
+
+    def test_first_instruction_checks_arch(self) -> None:
+        assert self.data is not None
+        first = seccomp_instructions(self.data)[0]
+        self.assertEqual(first, (sandbox.BPF_LD_ABS, 0, 0, 4))
+
+    def test_arch_mismatch_kills(self) -> None:
+        assert self.data is not None
+        insns = seccomp_instructions(self.data)
+        self.assertEqual(insns[2], (sandbox.BPF_RET, 0, 0, sandbox.SECCOMP_RET_KILL_PROCESS))
+
+    def test_actions_are_limited_to_known_set(self) -> None:
+        assert self.data is not None
+        allowed_actions = {
+            sandbox.SECCOMP_RET_ALLOW,
+            sandbox.SECCOMP_RET_KILL_PROCESS,
+            sandbox.SECCOMP_RET_ERRNO_EPERM,
+            sandbox.SECCOMP_RET_ERRNO_ENOSYS,
+        }
+        for code, _jt, _jf, k in seccomp_instructions(self.data):
+            if code == sandbox.BPF_RET:
+                self.assertIn(k, allowed_actions)
+
+    def test_clone_namespace_mask_and_socket_allowlist_present(self) -> None:
+        assert self.data is not None
+        k_values = {k for _code, _jt, _jf, k in seccomp_instructions(self.data)}
+        self.assertIn(sandbox.CLONE_NAMESPACE_FLAGS, k_values)
+        for domain in sandbox.SOCK_DOMAIN_ALLOWLIST:
+            self.assertIn(domain, k_values)
+
+    def test_filter_is_deterministic(self) -> None:
+        self.assertEqual(self.data, sandbox.build_seccomp_filter())
+
+    def action_for(self, number: int) -> int | None:
+        assert self.data is not None
+        insns = seccomp_instructions(self.data)
+        for idx, (code, jt, _jf, k) in enumerate(insns):
+            if code == sandbox.BPF_JEQ and k == number:
+                target = idx + 1 + jt
+                if 0 <= target < len(insns) and insns[target][0] == sandbox.BPF_RET:
+                    return insns[target][3]
+        return None
+
+    def test_blocked_syscalls_report_eperm(self) -> None:
+        for number in (
+            165,  # mount
+            101,  # ptrace
+            321,  # bpf
+            300 if os.uname().machine.lower() in ("x86_64", "amd64") else 262,  # fanotify_init
+        ):
+            with self.subTest(syscall=number):
+                self.assertEqual(self.action_for(number), sandbox.SECCOMP_RET_ERRNO_EPERM)
+
+    def test_io_uring_reports_enosys(self) -> None:
+        for number in (425, 426, 427):
+            with self.subTest(syscall=number):
+                self.assertEqual(self.action_for(number), sandbox.SECCOMP_RET_ERRNO_ENOSYS)
+        self.assertEqual(self.action_for(435), sandbox.SECCOMP_RET_ERRNO_ENOSYS)  # clone3
+
+    def test_unsupported_arch_returns_none(self) -> None:
+        fake = os.uname_result(["Linux", "host", "6.0", "#1", "s390x"])
+        with mock.patch.object(sandbox.os, "uname", return_value=fake):
+            self.assertIsNone(sandbox.build_seccomp_filter())
+
+    def test_disabled_by_env(self) -> None:
+        with mock.patch.dict(os.environ, {"OPENCODE_SANDBOX_SECCOMP": "0"}):
+            self.assertIsNone(sandbox.open_seccomp_filter())
+
+    def test_open_filter_returns_seekable_fd(self) -> None:
+        handle = sandbox.open_seccomp_filter()
+        if handle is None:
+            self.skipTest("unsupported architecture")
+        try:
+            self.assertTrue(os.get_inheritable(handle.fileno()))
+            self.assertTrue(handle.read())
+        finally:
+            handle.close()
+
+
+class PickPortTest(unittest.TestCase):
+    def test_port_in_range_and_free(self) -> None:
+        port = sandbox.pick_port()
+        self.assertIsNotNone(port)
+        assert port is not None
+        self.assertGreaterEqual(port, 42000)
+        self.assertLessEqual(port, 50000)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", port))
+
+
+class LogTailTest(unittest.TestCase):
+    def test_none_and_missing(self) -> None:
+        self.assertEqual(sandbox.log_tail(None), "")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(sandbox.log_tail(Path(tmp) / "absent.log"), "")
+
+    def test_returns_last_lines_prefixed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            path.write_text("".join(f"line{i}\n" for i in range(10)), encoding="utf-8")
+            self.assertEqual(sandbox.log_tail(path), "\nline5\nline6\nline7\nline8\nline9")
+
+    def test_empty_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            path.write_text("", encoding="utf-8")
+            self.assertEqual(sandbox.log_tail(path), "")
+
+
+class TunnelIdleTimeoutTest(unittest.TestCase):
+    def test_default_and_explicit_values(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENCODE_SANDBOX_TUNNEL_IDLE", None)
+            self.assertEqual(sandbox.tunnel_idle_timeout(), sandbox.TUNNEL_IDLE_TIMEOUT)
+        for raw, expected in (("60", 60.0), ("0", 0.0), ("0.5", 0.5)):
+            with self.subTest(raw=raw):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_TUNNEL_IDLE": raw}, clear=False
+                ):
+                    self.assertEqual(sandbox.tunnel_idle_timeout(), expected)
+
+    def test_invalid_values_are_rejected(self) -> None:
+        for raw in ("abc", "-1", "", "nan", "inf", "-inf", "infinity"):
+            with self.subTest(raw=raw):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_TUNNEL_IDLE": raw}, clear=False
+                ):
+                    with redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit):
+                            sandbox.tunnel_idle_timeout()
+
+    def test_proxy_uses_configured_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ, {"OPENCODE_SANDBOX_TUNNEL_IDLE": "42"}, clear=False
+            ):
+                proxy = sandbox.SandboxProxy(
+                    "127.0.0.1", 0, ("openrouter.ai",), Path(tmp) / "log"
+                )
+        self.assertEqual(proxy.idle_timeout, 42.0)
+
+
+class WriteSdkShimTest(unittest.TestCase):
+    def test_writes_executable_shim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nested" / "sdk"
+            sandbox.write_sdk_shim(path)
+            self.assertEqual(path.read_text(encoding="utf-8"), sandbox.SDK_SHIM)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+            self.assertIn("sdkman-init.sh", sandbox.SDK_SHIM)
+
+    def test_symlink_target_is_not_overwritten(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.write_text("keep", encoding="utf-8")
+            link = Path(tmp) / "sdk"
+            link.symlink_to(target)
+            with self.assertRaises(OSError):
+                sandbox.write_sdk_shim(link)
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+
+class WriteSandboxServiceConfigTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.config_dir = self.root / "config"
+        self.config_dir.mkdir()
+        self.target = self.root / "service-config.json"
+        patcher = mock.patch.object(sandbox, "CONFIG_DIR", self.config_dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_writes_private_random_password(self) -> None:
+        password = sandbox.write_sandbox_service_config(self.target, 4567)
+        data = json.loads(self.target.read_text(encoding="utf-8"))
+        self.assertEqual(data, {"password": password, "port": 4567})
+        self.assertRegex(password, r"^[0-9a-f]{64}$")
+        self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(self.target.read_text(encoding="utf-8").endswith("}\n"))
+
+    def test_password_is_unique_per_run(self) -> None:
+        first = sandbox.write_sandbox_service_config(self.target, 4567)
+        second = sandbox.write_sandbox_service_config(self.target, 4567)
+        self.assertNotEqual(first, second)
+
+    def test_host_password_is_never_reused(self) -> None:
+        (self.config_dir / "service.json").write_text(
+            json.dumps({"password": "host-secret", "port": 1234}), encoding="utf-8"
+        )
+        password = sandbox.write_sandbox_service_config(self.target, 4567)
+        self.assertNotEqual(password, "host-secret")
+        self.assertNotIn("host-secret", self.target.read_text(encoding="utf-8"))
+
+
+class ProcessHelpersTest(unittest.TestCase):
+    def test_wait_maps_signal_to_128_plus_n(self) -> None:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import os,signal; os.kill(os.getpid(), signal.SIGTERM)"]
+        )
+        self.assertEqual(sandbox.wait_bwrap_process(proc), 143)
+
+    def test_wait_passes_through_exit_code(self) -> None:
+        proc = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"])
+        self.assertEqual(sandbox.wait_bwrap_process(proc), 7)
+
+    def test_terminate_stops_running_process(self) -> None:
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            sandbox.terminate_process(proc)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+    def test_terminate_is_noop_for_finished_process(self) -> None:
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        sandbox.terminate_process(proc)  # must not raise
+        self.assertIsNotNone(proc.poll())
+
+    def test_run_bwrap_propagates_exit_codes(self) -> None:
+        self.assertEqual(sandbox.run_bwrap(["true"]), 0)
+        self.assertEqual(sandbox.run_bwrap(["false"]), 1)
+        self.assertEqual(sandbox.run_bwrap([sys.executable, "-c", "raise SystemExit(9)"]), 9)
+
+
+class WritePrivateTextTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "file"
+
+    def test_writes_content_with_0600(self) -> None:
+        sandbox.write_private_text(self.path, "hello\n")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "hello\n")
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_tightens_existing_permissive_file(self) -> None:
+        self.path.write_text("old", encoding="utf-8")
+        self.path.chmod(0o644)
+        sandbox.write_private_text(self.path, "new")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "new")
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_umask_does_not_leak_permissions(self) -> None:
+        previous = os.umask(0o777)
+        try:
+            sandbox.write_private_text(self.path, "x")
+        finally:
+            os.umask(previous)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_symlink_is_not_followed(self) -> None:
+        target = Path(self.tmp.name) / "target"
+        target.write_text("safe", encoding="utf-8")
+        link = Path(self.tmp.name) / "link"
+        link.symlink_to(target)
+        with self.assertRaises(OSError):
+            sandbox.write_private_text(link, "clobbered")
+        self.assertEqual(target.read_text(encoding="utf-8"), "safe")
+
+
+class RotateProxyLogTest(unittest.TestCase):
+    def test_removes_only_oversized_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "proxy.log"
+            path.write_bytes(b"x" * 10)
+            sandbox.rotate_proxy_log(path)
+            self.assertTrue(path.exists())
+            with mock.patch.object(sandbox, "LOG_MAX_BYTES", 4):
+                sandbox.rotate_proxy_log(path)
+            self.assertFalse(path.exists())
+
+    def test_missing_log_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox.rotate_proxy_log(Path(tmp) / "absent.log")
+
+
+class SweepStaleFilesTest(unittest.TestCase):
+    def test_removes_old_matching_files_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "service-config-123.json"
+            fresh = root / "service-config-456.json"
+            other = root / "keep.txt"
+            for path in (old, fresh, other):
+                path.write_text("x", encoding="utf-8")
+            stale_time = time.time() - 2 * sandbox.STALE_MAX_AGE
+            os.utime(old, (stale_time, stale_time))
+            sandbox.sweep_stale_files(root, ("service-config-*.json",))
+            self.assertFalse(old.exists())
+            self.assertTrue(fresh.exists())
+            self.assertTrue(other.exists())
+
+    def test_zero_age_removes_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "service-config.json"
+            legacy.write_text("{}", encoding="utf-8")
+            fresh_time = time.time() - 1
+            os.utime(legacy, (fresh_time, fresh_time))
+            sandbox.sweep_stale_files(Path(tmp), ("service-config.json",), max_age=0.0)
+            self.assertFalse(legacy.exists())
+
+    def test_missing_directory_is_ignored(self) -> None:
+        sandbox.sweep_stale_files(Path("/nonexistent-opencode-sandbox"), ("*",))
+
+
+class ReadStatusLineTest(unittest.TestCase):
+    def pipe(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        return read_fd, write_fd
+
+    def test_reads_newline_terminated_line(self) -> None:
+        read_fd, write_fd = self.pipe()
+        os.write(write_fd, b'{"child-pid": 42}\n')
+        self.assertEqual(sandbox.read_status_line(read_fd, 2.0), '{"child-pid": 42}\n')
+
+    def test_timeout_returns_none(self) -> None:
+        read_fd, _write_fd = self.pipe()
+        started = time.monotonic()
+        self.assertIsNone(sandbox.read_status_line(read_fd, 0.2))
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_eof_returns_empty_string(self) -> None:
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        os.close(write_fd)
+        self.assertEqual(sandbox.read_status_line(read_fd, 2.0), "")
+
+    def test_partial_line_times_out_instead_of_blocking(self) -> None:
+        read_fd, write_fd = self.pipe()
+        os.write(write_fd, b"partial")
+        started = time.monotonic()
+        self.assertIsNone(sandbox.read_status_line(read_fd, 0.2))
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_long_line_is_truncated_at_first_newline(self) -> None:
+        read_fd, write_fd = self.pipe()
+        os.write(write_fd, b"first\nsecond\n")
+        self.assertEqual(sandbox.read_status_line(read_fd, 2.0), "first\n")
+
+    def test_long_line_split_across_reads(self) -> None:
+        read_fd, write_fd = self.pipe()
+        payload = b"x" * 5000 + b"\n"
+        os.write(write_fd, payload)
+        self.assertEqual(sandbox.read_status_line(read_fd, 2.0), payload.decode())
+
+    def test_eof_without_newline_returns_partial_line(self) -> None:
+        # slirp4netns --ready-fd writes "1" and closes the fd without a newline;
+        # EOF must complete the read instead of timing out.
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        os.write(write_fd, b"1")
+        os.close(write_fd)
+        self.assertEqual(sandbox.read_status_line(read_fd, 2.0), "1")
+
+
+class WaitBwrapSupervisedTest(unittest.TestCase):
+    @staticmethod
+    def fake(returncode=None, poll=None, wait_error=None):
+        proc = mock.Mock()
+        proc.wait.return_value = returncode
+        proc.poll.return_value = poll
+        proc.wait.side_effect = wait_error
+        return proc
+
+    def test_returns_exit_code_while_helper_is_alive(self) -> None:
+        helper = self.fake(poll=None)
+        self.assertEqual(
+            sandbox.wait_bwrap_supervised(self.fake(returncode=0), helper), 0
+        )
+        self.assertEqual(
+            sandbox.wait_bwrap_supervised(self.fake(returncode=5), helper), 5
+        )
+        self.assertEqual(
+            sandbox.wait_bwrap_supervised(self.fake(returncode=-15), helper), 143
+        )
+
+    def test_dies_and_terminates_when_helper_exits(self) -> None:
+        proc = self.fake(wait_error=subprocess.TimeoutExpired("bwrap", 0.5))
+        helper = self.fake(poll=1)
+        helper.returncode = 1
+        with mock.patch.object(sandbox, "terminate_process") as terminate:
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    sandbox.wait_bwrap_supervised(proc, helper)
+        terminate.assert_called_once_with(proc)
+
+    def test_interrupt_terminates_bwrap_and_propagates(self) -> None:
+        proc = self.fake(wait_error=KeyboardInterrupt())
+        helper = self.fake(poll=None)
+        with mock.patch.object(sandbox, "terminate_process") as terminate:
+            with self.assertRaises(KeyboardInterrupt):
+                sandbox.wait_bwrap_supervised(proc, helper)
+        terminate.assert_called_once_with(proc)
+
+
+class SelectNetBackendTest(unittest.TestCase):
+    @staticmethod
+    def _which(available: set[str]) -> Callable[[str], str | None]:
+        def fake(name: str) -> str | None:
+            return f"/usr/bin/{name}" if name in available else None
+
+        return fake
+
+    def test_default_backend_is_auto(self) -> None:
+        env = dict(os.environ)
+        env.pop("OPENCODE_SANDBOX_NET_BACKEND", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch.object(
+                sandbox.shutil, "which", side_effect=self._which({"pasta"})
+            ):
+                self.assertEqual(
+                    sandbox.select_net_backend(), ("pasta", "/usr/bin/pasta")
+                )
+
+    def test_auto_prefers_pasta(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"OPENCODE_SANDBOX_NET_BACKEND": "auto"}, clear=False
+        ):
+            with mock.patch.object(
+                sandbox.shutil,
+                "which",
+                side_effect=self._which({"pasta", "slirp4netns"}),
+            ):
+                self.assertEqual(
+                    sandbox.select_net_backend(), ("pasta", "/usr/bin/pasta")
+                )
+
+    def test_auto_fails_closed_and_suggests_slirp4netns(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"OPENCODE_SANDBOX_NET_BACKEND": "auto"}, clear=False
+        ):
+            with mock.patch.object(
+                sandbox.shutil, "which", side_effect=self._which({"slirp4netns"})
+            ):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit):
+                        sandbox.select_net_backend()
+        self.assertIn("pasta not found in PATH", stderr.getvalue())
+        self.assertIn("OPENCODE_SANDBOX_NET_BACKEND=slirp4netns", stderr.getvalue())
+
+    def test_forced_pasta_does_not_fall_back(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"OPENCODE_SANDBOX_NET_BACKEND": "pasta"}, clear=False
+        ):
+            with mock.patch.object(
+                sandbox.shutil, "which", side_effect=self._which({"slirp4netns"})
+            ):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit):
+                        sandbox.select_net_backend()
+        self.assertIn("pasta not found in PATH", stderr.getvalue())
+
+    def test_forced_slirp4netns_is_used_even_with_pasta(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"OPENCODE_SANDBOX_NET_BACKEND": "slirp4netns"}, clear=False
+        ):
+            with mock.patch.object(
+                sandbox.shutil,
+                "which",
+                side_effect=self._which({"pasta", "slirp4netns"}),
+            ):
+                self.assertEqual(
+                    sandbox.select_net_backend(),
+                    ("slirp4netns", "/usr/bin/slirp4netns"),
+                )
+
+    def test_forced_slirp4netns_missing_names_package(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"OPENCODE_SANDBOX_NET_BACKEND": "slirp4netns"}, clear=False
+        ):
+            with mock.patch.object(sandbox.shutil, "which", return_value=None):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit):
+                        sandbox.select_net_backend()
+        self.assertIn("slirp4netns not found in PATH", stderr.getvalue())
+
+    def test_invalid_backend_is_rejected(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"OPENCODE_SANDBOX_NET_BACKEND": "bogus"}, clear=False
+        ):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.select_net_backend()
+        self.assertIn("invalid OPENCODE_SANDBOX_NET_BACKEND", stderr.getvalue())
+
+
+class NetHelperCommandTest(unittest.TestCase):
+    def test_pasta_command_forwards_only_the_proxy_port(self) -> None:
+        cmd = sandbox.build_pasta_command(
+            "/usr/bin/pasta", 4321, 4444, Path("/tmp/p.pid"), Path("/tmp/p.log")
+        )
+        self.assertIn("--splice-only", cmd)
+        self.assertIn("4444:127.0.0.1/4444", cmd)
+        self.assertEqual(cmd[cmd.index("--pid") + 1], "/tmp/p.pid")
+        self.assertEqual(cmd[cmd.index("--log-file") + 1], "/tmp/p.log")
+        self.assertEqual(cmd[-1], "4321")
+
+    def test_slirp_command_configures_and_reports_readiness(self) -> None:
+        cmd = sandbox.build_slirp_command("/usr/bin/slirp4netns", 4321, 9, 8)
+        self.assertIn("--configure", cmd)
+        self.assertIn(f"--mtu={sandbox.SLIRP_MTU}", cmd)
+        self.assertIn("--netns-type=pid", cmd)
+        self.assertEqual(cmd[cmd.index("--ready-fd") + 1], "9")
+        self.assertEqual(cmd[cmd.index("--exit-fd") + 1], "8")
+        # PID then TAPNAME are the two required positional arguments.
+        self.assertEqual(cmd[-2], "4321")
+        self.assertEqual(cmd[-1], sandbox.SLIRP_TAPNAME)
+
+    def test_slirp_command_keeps_host_loopback_reachable(self) -> None:
+        cmd = sandbox.build_slirp_command("/usr/bin/slirp4netns", 1, 2, 3)
+        self.assertNotIn("--disable-host-loopback", cmd)
+        self.assertEqual(sandbox.SLIRP_PROXY_HOST, "10.0.2.2")
+
+
+class EgressFilterTest(unittest.TestCase):
+    TOOLS = {"nft", "nsenter"}
+    RESOLVED = ("/usr/bin/nsenter", "/usr/bin/nft")
+
+    def _which(self, available: set[str]) -> Callable[[str], str | None]:
+        return lambda name: f"/usr/bin/{name}" if name in available else None
+
+    def test_rules_cover_ipv4_and_ipv6_and_allow_only_the_proxy_port(self) -> None:
+        rules = sandbox.build_slirp_egress_rules(4444)
+        # inet so IPv6 also falls through to the drop policy.
+        self.assertIn(f"table inet {sandbox.SLIRP_NFT_TABLE}", rules)
+        self.assertIn("policy drop", rules)
+        self.assertIn('oifname "lo" accept', rules)
+        self.assertIn("ip daddr 10.0.2.2 tcp dport 4444 accept", rules)
+        self.assertNotIn("ip6 daddr", rules)
+
+    def test_tool_detection(self) -> None:
+        with mock.patch.object(
+            sandbox.shutil, "which", side_effect=self._which(self.TOOLS)
+        ):
+            self.assertEqual(
+                sandbox.slirp_filter_tools(), ("/usr/bin/nsenter", "/usr/bin/nft")
+            )
+        with mock.patch.object(sandbox.shutil, "which", return_value=None):
+            self.assertIsNone(sandbox.slirp_filter_tools())
+        with mock.patch.object(
+            sandbox.shutil, "which", side_effect=self._which({"nft"})
+        ):
+            self.assertIsNone(sandbox.slirp_filter_tools())
+
+    def test_noop_when_tools_are_none(self) -> None:
+        with mock.patch.object(sandbox.subprocess, "run") as run:
+            sandbox.install_slirp_egress_filter(1234, 4444, None)
+        run.assert_not_called()
+
+    def test_invokes_nft_in_the_sandbox_netns(self) -> None:
+        completed = mock.Mock(returncode=0, stderr="", stdout="")
+        with mock.patch.object(
+            sandbox.subprocess, "run", return_value=completed
+        ) as run:
+            sandbox.install_slirp_egress_filter(1234, 4444, self.RESOLVED)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:5], ["/usr/bin/nsenter", "-t", "1234", "-U", "-n"])
+        self.assertIn("--preserve-credentials", argv)
+        self.assertEqual(argv[-3:], ["/usr/bin/nft", "-f", "-"])
+        self.assertEqual(
+            run.call_args.kwargs["input"], sandbox.build_slirp_egress_rules(4444)
+        )
+        self.assertEqual(run.call_args.kwargs["timeout"], sandbox.NET_READY_TIMEOUT)
+
+    def test_failure_is_reported(self) -> None:
+        completed = mock.Mock(returncode=1, stderr="boom", stdout="")
+        with mock.patch.object(sandbox.subprocess, "run", return_value=completed):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.install_slirp_egress_filter(1234, 4444, self.RESOLVED)
+        self.assertIn("failed to install the slirp4netns egress filter", stderr.getvalue())
+        self.assertIn("boom", stderr.getvalue())
+
+    def test_timeout_is_reported(self) -> None:
+        with mock.patch.object(
+            sandbox.subprocess, "run", side_effect=subprocess.TimeoutExpired("nft", 5)
+        ):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.install_slirp_egress_filter(1234, 4444, self.RESOLVED)
+        self.assertIn("timed out installing the slirp4netns egress filter", stderr.getvalue())
+
+
+class RemotePairTest(unittest.TestCase):
+    def test_truthy_values(self) -> None:
+        for value in ("1", "true", "TRUE", "Yes", "on", "  ON "):
+            with self.subTest(value=value):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_REMOTE_PAIR": value}, clear=False
+                ):
+                    self.assertTrue(sandbox.remote_pair_enabled())
+
+    def test_falsy_values(self) -> None:
+        env = dict(os.environ)
+        env.pop("OPENCODE_SANDBOX_REMOTE_PAIR", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertFalse(sandbox.remote_pair_enabled())
+        for value in ("0", "no", "false", "off", "", "2"):
+            with self.subTest(value=value):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_REMOTE_PAIR": value}, clear=False
+                ):
+                    self.assertFalse(sandbox.remote_pair_enabled())
+
+    def test_extend_allow_hosts_appends_and_deduplicates(self) -> None:
+        hosts = ["example.com"]
+        sandbox.extend_allow_hosts(hosts)
+        self.assertIn("opentunnel.xyz", hosts)
+        self.assertIn("*.opentunnel.xyz", hosts)
+        self.assertIn("*.anomalyco.workers.dev", hosts)
+        before = list(hosts)
+        sandbox.extend_allow_hosts(hosts)
+        self.assertEqual(hosts, before)
+
+    def test_prepare_writable_config_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            dest = root / "dest"
+            (src / "opencode.json").write_text("{}", encoding="utf-8")
+            (src / "sub").mkdir()
+            (src / "sub" / "f").write_text("x", encoding="utf-8")
+            (src / "link").symlink_to(src / "opencode.json")
+            (src / "service.json").write_text(
+                '{"password": "host-secret"}', encoding="utf-8"
+            )
+
+            sandbox.prepare_writable_config_dir(src, dest, 4545)
+
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((dest / "opencode.json").read_text(encoding="utf-8"), "{}")
+            self.assertEqual((dest / "sub" / "f").read_text(encoding="utf-8"), "x")
+            self.assertTrue((dest / "link").is_symlink())
+            data = json.loads((dest / "service.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["port"], 4545)
+            self.assertRegex(data["password"], r"^[0-9a-f]{64}$")
+            self.assertNotEqual(data["password"], "host-secret")
+            self.assertEqual((dest / "service.json").stat().st_mode & 0o777, 0o600)
+            # The directory must be writable so opencode can persist temp files.
+            (dest / "service.json.2.tmp").write_text("x", encoding="utf-8")
+
+    def test_prepare_refuses_a_symlinked_dest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "opencode.json").write_text("{}", encoding="utf-8")
+            victim = root / "victim"
+            victim.mkdir()
+            (victim / "keep").write_text("keep", encoding="utf-8")
+            dest = root / "dest"
+            dest.symlink_to(victim)
+
+            sandbox.prepare_writable_config_dir(src, dest, 4545)
+
+            # The planted symlink must be replaced, not followed.
+            self.assertFalse(dest.is_symlink())
+            self.assertTrue(dest.is_dir())
+            self.assertEqual((victim / "keep").read_text(encoding="utf-8"), "keep")
+            self.assertFalse((victim / "opencode.json").exists())
+
+    def test_prepare_tolerates_special_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "opencode.json").write_text("{}", encoding="utf-8")
+            os.mkfifo(src / "fifo")
+            dest = root / "dest"
+
+            sandbox.prepare_writable_config_dir(src, dest, 4545)
+
+            self.assertTrue((dest / "opencode.json").is_file())
+            self.assertFalse((dest / "fifo").exists())
+
+    def test_copy_file_nofollow_refuses_planted_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "f").write_text("data", encoding="utf-8")
+            dest = root / "dest"
+            dest.mkdir()
+            victim = root / "victim"
+            victim.write_text("keep", encoding="utf-8")
+            (dest / "f").symlink_to(victim)
+
+            with self.assertRaises(OSError):
+                sandbox.copy_file_nofollow(src / "f", dest / "f")
+
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
+    def test_copy_file_nofollow_unlinks_partial_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "f"
+            src.write_text("data", encoding="utf-8")
+            dest = root / "g"
+
+            with mock.patch.object(
+                sandbox.shutil, "copyfileobj", side_effect=OSError("boom")
+            ):
+                with self.assertRaises(OSError):
+                    sandbox.copy_file_nofollow(src, dest)
+
+            self.assertFalse(dest.exists())
+
+    def test_copy_file_nofollow_preserves_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "f"
+            src.write_text("data", encoding="utf-8")
+            src.chmod(0o755)
+            dest = root / "g"
+
+            sandbox.copy_file_nofollow(src, dest)
+
+            self.assertEqual(dest.read_text(encoding="utf-8"), "data")
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o755)
+
+    def test_prepare_skips_nested_special_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            (src / "sub").mkdir(parents=True)
+            (src / "sub" / "opencode.json").write_text("{}", encoding="utf-8")
+            os.mkfifo(src / "sub" / "fifo")
+            dest = root / "dest"
+
+            sandbox.prepare_writable_config_dir(src, dest, 4545)
+
+            self.assertTrue((dest / "sub" / "opencode.json").is_file())
+            self.assertFalse((dest / "sub" / "fifo").exists())
+
+    def test_setup_remote_pair_config_cleans_up_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            dest = root / "dest"
+
+            def boom(*_args, **_kwargs):
+                dest.mkdir(parents=True, exist_ok=True)
+                (dest / "partial").write_text("x", encoding="utf-8")
+                raise OSError("nope")
+
+            with mock.patch.object(sandbox, "prepare_writable_config_dir", boom):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit):
+                        sandbox.setup_remote_pair_config(src, dest, 4545)
+            self.assertIn("cannot prepare the writable config dir", stderr.getvalue())
+            self.assertFalse(dest.exists())
+
+    def test_setup_remote_pair_config_returns_bind_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "config"
+            src.mkdir()
+            (src / "opencode.json").write_text("{}", encoding="utf-8")
+            dest = root / "copy"
+
+            bind = sandbox.setup_remote_pair_config(src, dest, 4545)
+
+            self.assertEqual(bind, ["--bind", str(dest), str(src)])
+            self.assertTrue((dest / "service.json").is_file())
+
+    def test_sweep_stale_dirs_removes_only_old_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "config-111"
+            fresh = root / "config-222"
+            other = root / "keep"
+            for path in (old, fresh, other):
+                path.mkdir()
+            stale = time.time() - 2 * sandbox.STALE_MAX_AGE
+            os.utime(old, (stale, stale))
+
+            with mock.patch.object(sandbox, "pid_is_alive", return_value=False):
+                sandbox.sweep_stale_dirs(root, "config-*")
+
+            self.assertFalse(old.exists())
+            self.assertTrue(fresh.exists())
+            self.assertTrue(other.exists())
+
+    def test_sweep_stale_dirs_keeps_a_live_pid(self) -> None:
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"]
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                live = root / f"config-{child.pid}"
+                live.mkdir()
+                stale = time.time() - 2 * sandbox.STALE_MAX_AGE
+                os.utime(live, (stale, stale))
+
+                sandbox.sweep_stale_dirs(root, "config-*")
+
+                self.assertTrue(live.exists())
+        finally:
+            sandbox.terminate_process(child)
+
+    def test_sweep_stale_dirs_skips_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            target.mkdir()
+            link = root / "config-4321"
+            link.symlink_to(target)
+            stale = time.time() - 2 * sandbox.STALE_MAX_AGE
+            os.utime(link, (stale, stale), follow_symlinks=False)
+
+            sandbox.sweep_stale_dirs(root, "config-*")
+
+            self.assertTrue(link.is_symlink())
+            self.assertTrue(target.exists())
+
+    def test_trailing_pid(self) -> None:
+        self.assertEqual(sandbox.trailing_pid("config-1234"), 1234)
+        self.assertIsNone(sandbox.trailing_pid("config"))
+        self.assertIsNone(sandbox.trailing_pid("config-abc"))
+        self.assertTrue(sandbox.pid_is_alive(os.getpid()))
+
+
+class RunBwrapProxySlirpTest(unittest.TestCase):
+    def test_filter_is_installed_before_the_go_file(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        go_host = root / "go"
+        net_log = root / "slirp.log"
+        status_r, status_w = os.pipe()
+
+        events: list[str] = []
+        filter_mock = mock.Mock(
+            side_effect=lambda *_a, **_k: events.append("filter")
+        )
+        go_mock = mock.Mock(side_effect=lambda *_a, **_k: events.append("go"))
+        fake_bwrap = mock.Mock()
+        fake_bwrap.poll.return_value = None
+        with mock.patch.object(sandbox.subprocess, "Popen", return_value=fake_bwrap):
+            with mock.patch.object(
+                sandbox, "read_status_line", return_value='{"child-pid": 4321}\n'
+            ):
+                with mock.patch.object(
+                    sandbox, "_start_slirp", return_value=mock.Mock()
+                ):
+                    with mock.patch.object(
+                        sandbox, "install_slirp_egress_filter", filter_mock
+                    ):
+                        with mock.patch.object(
+                            sandbox, "write_file_nofollow", go_mock
+                        ):
+                            with mock.patch.object(
+                                sandbox, "wait_bwrap_supervised", return_value=0
+                            ):
+                                rc = sandbox.run_bwrap_proxy(
+                                    ["bwrap"],
+                                    [],
+                                    status_r,
+                                    status_w,
+                                    backend="slirp4netns",
+                                    net_bin="/usr/bin/slirp4netns",
+                                    net_pidfile=None,
+                                    net_log=net_log,
+                                    go_host=go_host,
+                                    local_port=4444,
+                                    filter_tools=("/usr/bin/nsenter", "/usr/bin/nft"),
+                                )
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, ["filter", "go"])
+        filter_mock.assert_called_once_with(
+            4321, 4444, ("/usr/bin/nsenter", "/usr/bin/nft")
+        )
+
+
+class WaitPastaReadyTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pidfile = Path(self.tmp.name) / "pasta.pid"
+
+    @staticmethod
+    def fake(poll: int | None) -> mock.Mock:
+        proc = mock.Mock()
+        proc.poll.return_value = poll
+        return proc
+
+    def test_true_once_pidfile_is_written(self) -> None:
+        self.pidfile.write_text("1234\n", encoding="utf-8")
+        self.assertTrue(sandbox.wait_pasta_ready(self.fake(None), self.pidfile, 1.0))
+
+    def test_false_when_helper_exits(self) -> None:
+        self.assertFalse(sandbox.wait_pasta_ready(self.fake(1), self.pidfile, 1.0))
+
+    def test_false_on_timeout(self) -> None:
+        self.assertFalse(sandbox.wait_pasta_ready(self.fake(None), self.pidfile, 0.1))
+
+    def test_empty_pidfile_is_not_ready(self) -> None:
+        self.pidfile.write_text("", encoding="utf-8")
+        self.assertFalse(sandbox.wait_pasta_ready(self.fake(None), self.pidfile, 0.1))
+
+
+# Stub helpers for the slirp4netns readiness handshake: it writes "1" to the
+# integer fd named by --ready-fd. A real helper then stays alive, so the
+# accepted-ready stub sleeps; the other two die/exits to cover the error paths.
+SLIRP_READY_STUB = """#!%s
+import os
+import sys
+import time
+
+fd = int(sys.argv[sys.argv.index("--ready-fd") + 1])
+os.write(fd, b"1")
+os.close(fd)  # slirp4netns closes the ready fd once configured
+time.sleep(3600)
+""" % sys.executable
+
+SLIRP_READY_THEN_EXIT_STUB = """#!%s
+import os
+import sys
+
+fd = int(sys.argv[sys.argv.index("--ready-fd") + 1])
+os.write(fd, b"1")
+# Exit without closing the fd explicitly: the fd closes at process exit, so
+# EOF and the child's death are the same event (no poll() race in the test).
+raise SystemExit(3)
+""" % sys.executable
+
+
+class StartSlirpTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.log = self.root / "slirp.log"
+
+    def write_stub(self, name: str, body: str) -> Path:
+        path = self.root / name
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_ready_signal_is_accepted(self) -> None:
+        stub = self.write_stub("slirp_ready", SLIRP_READY_STUB)
+        proc = sandbox._start_slirp(str(stub), 1234, self.log)
+        try:
+            # The helper signalled readiness and is still running.
+            self.assertIsNone(proc.poll())
+        finally:
+            sandbox.terminate_process(proc)
+        self.assertIsNotNone(proc.poll())
+
+    def test_silent_helper_is_reported(self) -> None:
+        stub = self.write_stub("slirp_silent", "#!/bin/sh\nexit 0\n")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                sandbox._start_slirp(str(stub), 1234, self.log)
+        self.assertIn("slirp4netns", stderr.getvalue())
+
+    def test_exit_after_readiness_is_reported(self) -> None:
+        stub = self.write_stub("slirp_die", SLIRP_READY_THEN_EXIT_STUB)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                sandbox._start_slirp(str(stub), 1234, self.log)
+        self.assertIn("exited after readiness", stderr.getvalue())
+
+    def test_unopenable_log_is_reported(self) -> None:
+        stub = self.write_stub("slirp_ready", SLIRP_READY_STUB)
+        # O_NOFOLLOW refuses a symlinked log path instead of following it.
+        link = self.root / "link.log"
+        link.symlink_to(self.root / "dangling-target")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                sandbox._start_slirp(str(stub), 1234, link)
+        self.assertIn("slirp4netns log", stderr.getvalue())
+
+
+def env_pairs(args: list[str]) -> dict[str, str]:
+    pairs: dict[str, str] = {}
+    for index, token in enumerate(args):
+        if token == "--setenv":
+            pairs[args[index + 1]] = args[index + 2]
+    return pairs
+
+
+class PassthroughEnvArgsTest(unittest.TestCase):
+    def test_only_set_variables_are_forwarded(self) -> None:
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=False):
+            os.environ.pop("USER", None)
+            os.environ.pop("LOGNAME", None)
+            os.environ.pop("NO_COLOR", None)
+            pairs = env_pairs(sandbox.passthrough_env_args())
+        self.assertEqual(pairs["TERM"], "xterm-256color")
+        self.assertNotIn("USER", pairs)
+        self.assertNotIn("LOGNAME", pairs)
+        self.assertNotIn("OPENCODE_SANDBOX_NET", pairs)
+
+    def test_extra_names_and_duplicates(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"MY_EXTRA": "value", "TERM": "xterm", "OPENCODE_SANDBOX_PASS_ENV": "MY_EXTRA, TERM, TERM"},
+            clear=False,
+        ):
+            names = sandbox.extra_passthrough_names()
+            raw = sandbox.passthrough_env_args(names)
+        self.assertEqual(names, ["MY_EXTRA", "TERM"])
+        self.assertEqual(env_pairs(raw)["MY_EXTRA"], "value")
+        # TERM is both in ENV_PASSTHROUGH and in the extra list: exactly one
+        # --setenv pair may reach bwrap.
+        self.assertEqual(raw.count("TERM"), 1)
+
+    def test_invalid_or_reserved_extra_names_are_rejected(self) -> None:
+        for value in ("HOME", "PATH", "http_proxy", "9BAD", "A-B", "../x"):
+            with self.subTest(value=value):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_PASS_ENV": value}, clear=False
+                ):
+                    with redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit):
+                            sandbox.extra_passthrough_names()
+
+    def test_secret_like_names_are_rejected(self) -> None:
+        for value in (
+            "OPENROUTER_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "MY_PASSWORD",
+            "SERVICE_CREDENTIAL",
+            "DEPLOY_PRIVATE_KEY",
+        ):
+            with self.subTest(value=value):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_PASS_ENV": value}, clear=False
+                ):
+                    with redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit):
+                            sandbox.extra_passthrough_names()
+
+
+class _BlockingReader:
+    async def read(self, _size: int) -> bytes:
+        await asyncio.sleep(3600)
+        return b""
+
+
+class _OneShotReader:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+
+    async def read(self, _size: int) -> bytes:
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+class _RecordingWriter:
+    def __init__(self) -> None:
+        self.written: list[bytes] = []
+        self.closed = False
+
+    def write(self, data: bytes) -> None:
+        self.written.append(data)
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class PipeIdleTest(unittest.IsolatedAsyncioTestCase):
+    def proxy(self, idle_timeout: float) -> object:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        instance = sandbox.SandboxProxy("127.0.0.1", 0, ("x",), Path(tmp.name) / "log")
+        instance.idle_timeout = idle_timeout
+        return instance
+
+    async def test_idle_tunnel_is_closed(self) -> None:
+        proxy = self.proxy(0.05)
+        writer = _RecordingWriter()
+        started = time.monotonic()
+        await proxy._pipe(_BlockingReader(), writer, [time.monotonic()])
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertTrue(writer.closed)
+
+    async def test_zero_disables_the_limit(self) -> None:
+        proxy = self.proxy(0)
+        writer = _RecordingWriter()
+        await proxy._pipe(_OneShotReader([b"data", b""]), writer, [time.monotonic()])
+        self.assertEqual(writer.written, [b"data"])
+        self.assertTrue(writer.closed)
+
+    async def test_shared_activity_budget_is_used(self) -> None:
+        proxy = self.proxy(0.05)
+        writer = _RecordingWriter()
+        activity = [time.monotonic() + 1.0]  # deadline in the future
+        await proxy._pipe(_OneShotReader([b"x", b""]), writer, activity)
+        self.assertEqual(writer.written, [b"x"])
+
+    async def test_data_refreshes_activity(self) -> None:
+        proxy = self.proxy(0.05)
+        activity = [time.monotonic() - 10.0]  # overdue to begin with
+        writer = _RecordingWriter()
+        await proxy._pipe(_OneShotReader([b"late"]), writer, activity)
+        # Overdue deadline closes before any read happens, so nothing is piped.
+        self.assertEqual(writer.written, [])
+        self.assertTrue(writer.closed)
+
+
+class ProxyLogFallbackTest(unittest.TestCase):
+    def test_fallback_open_is_private(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "proxy.log"
+            proxy = sandbox.SandboxProxy("127.0.0.1", 0, ("x",), log_path)
+            proxy._log_handle = None
+            proxy._log("hello")
+            self.assertIn("hello", log_path.read_text(encoding="utf-8"))
+            self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
+
+    def test_symlinked_log_is_not_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.write_text("keep", encoding="utf-8")
+            log_path = Path(tmp) / "proxy.log"
+            log_path.symlink_to(target)
+            proxy = sandbox.SandboxProxy("127.0.0.1", 0, ("x",), log_path)
+            proxy._log_handle = None
+            proxy._log("hello")  # must be swallowed, not written through
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+
+BWRAP_STUB = """#!/bin/sh
+printf '%s\\n' "$@" > "${BWRAP_ARGV_OUT:-/dev/null}"
+exit 0
+"""
+
+
+class BwrapArgvTest(unittest.TestCase):
+    """Black-box inspection of the bwrap argv via a stub bwrap on PATH."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        config_dir = self.home / ".config/opencode"
+        config_dir.mkdir(parents=True)
+        (config_dir / "service.json").write_text(json.dumps({"password": "host"}), encoding="utf-8")
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for name, body in (("opencode", "#!/bin/sh\nexit 0\n"), ("bwrap", BWRAP_STUB)):
+            path = self.bin / name
+            path.write_text(body, encoding="utf-8")
+            path.chmod(0o755)
+        self.argv_file = self.root / "bwrap-argv.txt"
+
+    def run_script(self, extra_env: dict[str, str] | None = None):
+        env = {
+            "HOME": str(self.home),
+            "PATH": str(self.bin),
+            "OPENCODE_SANDBOX_NET": "offline",
+            "BWRAP_ARGV_OUT": str(self.argv_file),
+        }
+        env.update(extra_env or {})
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            cwd=str(self.project),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return result
+
+    def argv(self) -> list[str]:
+        return self.argv_file.read_text(encoding="utf-8").splitlines()
+
+    def test_clearenv_comes_first_and_sets_home(self) -> None:
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.argv()
+        self.assertIn("--clearenv", args)
+        self.assertLess(args.index("--clearenv"), args.index("--setenv"))
+        pairs = env_pairs(args)
+        self.assertEqual(pairs["HOME"], str(self.home))
+        self.assertNotIn("OPENCODE_SANDBOX_NET", pairs)
+        self.assertNotIn("BWRAP_ARGV_OUT", pairs)
+
+    def test_isolation_flags_and_binds(self) -> None:
+        self.assertEqual(self.run_script().returncode, 0)
+        args = self.argv()
+        for flag in (
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-pid",
+            "--unshare-net",
+            "--die-with-parent",
+            "--new-session",
+        ):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, args)
+        self.assertIn(str(self.project), args)
+        self.assertIn(str(self.home / ".config/opencode"), args)
+
+    def config_binds(self, args: list[str]) -> list[list[str]]:
+        config = str(self.home / ".config/opencode")
+        return [args[i : i + 3] for i in range(len(args) - 2) if args[i + 2] == config]
+
+    def test_config_dir_is_read_only_by_default(self) -> None:
+        self.assertEqual(self.run_script().returncode, 0)
+        config = str(self.home / ".config/opencode")
+        self.assertIn(["--ro-bind", config, config], self.config_binds(self.argv()))
+
+    def test_remote_pair_binds_a_writable_config_copy(self) -> None:
+        result = self.run_script({"OPENCODE_SANDBOX_REMOTE_PAIR": "true"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = str(self.home / ".config/opencode")
+        binds = self.config_binds(self.argv())
+        self.assertNotIn(["--ro-bind", config, config], binds)
+        self.assertTrue(
+            any(
+                t[0] == "--bind" and Path(t[1]).name.startswith("config-")
+                for t in binds
+            ),
+            binds,
+        )
+
+    def test_extra_env_is_forwarded_only_when_requested(self) -> None:
+        self.assertEqual(
+            self.run_script({"OPENCODE_SANDBOX_PASS_ENV": "MY_EXTRA", "MY_EXTRA": "v"}).returncode,
+            0,
+        )
+        pairs = env_pairs(self.argv())
+        self.assertEqual(pairs["MY_EXTRA"], "v")
+        self.argv_file.unlink()
+        self.assertEqual(self.run_script({"MY_EXTRA": "v"}).returncode, 0)
+        self.assertNotIn("MY_EXTRA", env_pairs(self.argv()))
+
+    def test_reserved_pass_env_is_rejected_before_bwrap(self) -> None:
+        result = self.run_script({"OPENCODE_SANDBOX_PASS_ENV": "HOME"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("must not override HOME", result.stderr)
+        self.assertFalse(self.argv_file.exists())
+
+    def test_secret_pass_env_is_rejected_before_bwrap(self) -> None:
+        result = self.run_script({"OPENCODE_SANDBOX_PASS_ENV": "OPENROUTER_API_KEY"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("secret-like", result.stderr)
+        self.assertFalse(self.argv_file.exists())
+
+    def test_capabilities_are_dropped(self) -> None:
+        self.assertEqual(self.run_script().returncode, 0)
+        args = self.argv()
+        self.assertEqual(args[args.index("--cap-drop") + 1], "ALL")
+        self.assertNotIn("--cap-add", args)
+        self.assertNotIn("--privileged", args)
+
+
+class SandboxProxyTest(unittest.TestCase):
+    """Exercises the CONNECT proxy with denial paths that need no external network."""
+
+    def start_proxy(self, patterns=("openrouter.ai",)):
+        log_path = Path(self.tmp.name) / f"proxy-{time.time_ns()}.log"
+        proxy = sandbox.SandboxProxy("127.0.0.1", 0, patterns, log_path)
+        proxy.start()
+        self.addCleanup(proxy.stop)
+        return proxy, log_path
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_listens_on_assigned_port(self) -> None:
+        proxy, _log = self.start_proxy()
+        self.assertGreater(proxy.port, 0)
+        self.assertNotEqual(proxy.port, sandbox.PROXY_PORT)
+
+    def test_rejects_non_connect(self) -> None:
+        proxy, log_path = self.start_proxy()
+        response = exchange(proxy.port, b"GET http://openrouter.ai/ HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertIn(b"405 Method Not Allowed", response)
+        self.assertIn("DENY method='GET'", log_path.read_text(encoding="utf-8"))
+
+    def test_rejects_malformed_request_line(self) -> None:
+        proxy, log_path = self.start_proxy()
+        response = exchange(proxy.port, b"CONNECT\r\n\r\n")
+        self.assertIn(b"400 Bad Request", response)
+        self.assertIn("DENY malformed request", log_path.read_text(encoding="utf-8"))
+
+    def test_rejects_bad_authority(self) -> None:
+        proxy, log_path = self.start_proxy()
+        response = exchange(proxy.port, b"CONNECT openrouter.ai HTTP/1.1\r\n\r\n")
+        self.assertIn(b"400 Bad Request", response)
+        self.assertIn("DENY authority='openrouter.ai'", log_path.read_text(encoding="utf-8"))
+
+    def test_rejects_non_443_port(self) -> None:
+        proxy, log_path = self.start_proxy()
+        response = exchange(proxy.port, b"CONNECT openrouter.ai:8443 HTTP/1.1\r\n\r\n")
+        self.assertIn(b"403 Forbidden", response)
+        self.assertIn("DENY port 'openrouter.ai':8443", log_path.read_text(encoding="utf-8"))
+
+    def test_rejects_host_outside_allowlist(self) -> None:
+        proxy, log_path = self.start_proxy()
+        response = exchange(proxy.port, b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+        self.assertIn(b"403 Forbidden", response)
+        self.assertIn("DENY host 'example.com':443", log_path.read_text(encoding="utf-8"))
+
+    def test_rejects_allowlisted_host_resolving_to_loopback(self) -> None:
+        proxy, log_path = self.start_proxy(patterns=("localhost",))
+        response = exchange(proxy.port, b"CONNECT localhost:443 HTTP/1.1\r\n\r\n")
+        self.assertIn(b"403 Forbidden", response)
+        self.assertIn("DENY no public address 'localhost'", log_path.read_text(encoding="utf-8"))
+
+    def test_oversized_header_is_dropped(self) -> None:
+        proxy, _log = self.start_proxy()
+        response = exchange(proxy.port, b"A" * (sandbox.MAX_HEADER + 1024))
+        self.assertEqual(response, b"")
+
+    def test_silent_client_is_disconnected(self) -> None:
+        proxy, _log = self.start_proxy()
+        with mock.patch.object(sandbox, "HANDSHAKE_TIMEOUT", 0.25):
+            started = time.monotonic()
+            response = exchange(proxy.port, b"", idle_timeout=5.0)
+            elapsed = time.monotonic() - started
+        self.assertEqual(response, b"")
+        self.assertLess(elapsed, 4.0)
+
+    def test_stop_terminates_thread(self) -> None:
+        proxy, _log = self.start_proxy()
+        self.assertTrue(proxy._thread.is_alive())
+        proxy.stop()
+        self.assertFalse(proxy._thread.is_alive())
+        self.assertIsNone(proxy._log_handle)
+
+    def test_log_file_is_private(self) -> None:
+        proxy, log_path = self.start_proxy()
+        exchange(proxy.port, b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+        self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
+
+    def test_tunnel_slots_are_limited(self) -> None:
+        proxy, _log = self.start_proxy()
+        with mock.patch.object(sandbox, "MAX_TUNNELS", 2):
+            self.assertTrue(proxy._reserve_tunnel())
+            self.assertTrue(proxy._reserve_tunnel())
+            self.assertFalse(proxy._reserve_tunnel())
+            self.assertEqual(proxy._active_tunnels, 2)
+            proxy._release_tunnel()
+            self.assertEqual(proxy._active_tunnels, 1)
+            self.assertTrue(proxy._reserve_tunnel())
+            proxy._release_tunnel()
+            proxy._release_tunnel()
+            proxy._release_tunnel()  # extra release must not go negative
+            self.assertEqual(proxy._active_tunnels, 0)
+
+    def test_over_limit_clients_get_503(self) -> None:
+        proxy, log_path = self.start_proxy()
+        with mock.patch.object(sandbox, "MAX_TUNNELS", 0):
+            response = exchange(proxy.port, b"CONNECT openrouter.ai:443 HTTP/1.1\r\n\r\n")
+        self.assertIn(b"503 Service Unavailable", response)
+        self.assertIn("DENY too many tunnels", log_path.read_text(encoding="utf-8"))
+
+
+class CliBehaviourTest(unittest.TestCase):
+    """Black-box checks: exit codes and diagnostics before any sandbox is spawned."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.empty_bin = self.root / "empty-bin"
+        self.empty_bin.mkdir()
+        self.stub_bin = self.root / "stub-bin"
+        self.stub_bin.mkdir()
+        stub = self.stub_bin / "opencode"
+        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub.chmod(0o755)
+        self.install_bwrap_stub()
+
+    def install_bwrap_stub(self) -> None:
+        stub = self.stub_bin / "bwrap"
+        stub.write_text(BWRAP_STUB, encoding="utf-8")
+        stub.chmod(0o755)
+
+    def install_slirp_stub(self) -> None:
+        stub = self.stub_bin / "slirp4netns"
+        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub.chmod(0o755)
+
+    def run_script(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        base_env = {"HOME": str(self.home), "PATH": str(self.empty_bin)}
+        base_env.update(env or {})
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            cwd=str(self.root),
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def assert_dies(self, result: subprocess.CompletedProcess[str], needle: str) -> None:
+        self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
+        self.assertIn(needle, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def run_offline_with_stub(
+        self, extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            "OPENCODE_SANDBOX_NET": "offline",
+            "PATH": str(self.stub_bin),
+            "BWRAP_ARGV_OUT": str(self.root / "argv.txt"),
+        }
+        env.update(extra_env or {})
+        return self.run_script(env=env)
+
+    def test_state_dir_keeps_no_service_config_after_exit(self) -> None:
+        result = self.run_offline_with_stub()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        leftovers = list((self.home / ".local/state/opencode-sandbox").rglob("service-config*"))
+        self.assertEqual(leftovers, [])
+
+    def test_existing_host_service_json_is_untouched(self) -> None:
+        config_dir = self.home / ".config/opencode"
+        config_dir.mkdir(parents=True)
+        service = config_dir / "service.json"
+        service.write_text('{"password": "host"}', encoding="utf-8")
+        service.chmod(0o600)
+        result = self.run_offline_with_stub()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(service.read_text(encoding="utf-8"), '{"password": "host"}')
+        self.assertEqual(service.stat().st_mode & 0o777, 0o600)
+
+    def test_symlinked_service_json_mountpoint_is_refused(self) -> None:
+        config_dir = self.home / ".config/opencode"
+        config_dir.mkdir(parents=True)
+        (config_dir / "service.json").symlink_to(self.root / "missing-target")
+        result = self.run_offline_with_stub()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("cannot create", result.stderr)
+        self.assertFalse((self.root / "missing-target").exists())
+
+    def test_stale_shared_service_config_is_removed(self) -> None:
+        state = self.home / ".local/state/opencode-sandbox/deadbeefdeadbeef"
+        state.mkdir(parents=True)
+        legacy = state / "service-config.json"
+        legacy.write_text("{}", encoding="utf-8")
+        old = time.time() - 1
+        os.utime(legacy, (old, old))
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "offline",
+                "OPENCODE_SANDBOX_KEY": "deadbeefdeadbeef",
+            }
+        )
+        self.assertFalse(legacy.exists(), result.stderr)
+
+    def test_stale_net_sync_file_is_removed(self) -> None:
+        state = self.home / ".local/state/opencode-sandbox/cafebabecafebabe"
+        state.mkdir(parents=True)
+        stale = state / ".net-sync-123-456"
+        stale.write_text("go\n", encoding="utf-8")
+        old = time.time() - 2 * sandbox.STALE_MAX_AGE
+        os.utime(stale, (old, old))
+        result = self.run_offline_with_stub({"OPENCODE_SANDBOX_KEY": "cafebabecafebabe"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((state / ".net-sync-123-456").exists())
+
+    def test_invalid_net_mode(self) -> None:
+        result = self.run_script(env={"OPENCODE_SANDBOX_NET": "bogus"})
+        self.assert_dies(result, "invalid OPENCODE_SANDBOX_NET: bogus")
+
+    def test_remote_pair_warning_is_printed(self) -> None:
+        result = self.run_offline_with_stub({"OPENCODE_SANDBOX_REMOTE_PAIR": "true"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("OPENCODE_SANDBOX_REMOTE_PAIR is enabled", result.stderr)
+
+    def test_empty_allowlist_in_proxy_mode(self) -> None:
+        result = self.run_script(
+            env={"OPENCODE_SANDBOX_NET": "proxy", "OPENCODE_SANDBOX_ALLOW_HOSTS": ""}
+        )
+        self.assert_dies(result, "OPENCODE_SANDBOX_ALLOW_HOSTS must not be empty")
+
+    def test_missing_pasta_in_proxy_mode(self) -> None:
+        # auto fails closed and points at the slirp4netns opt-in.
+        result = self.run_script(env={"OPENCODE_SANDBOX_NET": "proxy"})
+        self.assert_dies(result, "pasta not found in PATH")
+        self.assertIn("OPENCODE_SANDBOX_NET_BACKEND=slirp4netns", result.stderr)
+
+    def test_missing_forced_slirp4netns_backend(self) -> None:
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "proxy",
+                "OPENCODE_SANDBOX_NET_BACKEND": "slirp4netns",
+            }
+        )
+        self.assert_dies(result, "slirp4netns not found in PATH")
+
+    def test_invalid_net_backend_is_rejected(self) -> None:
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "proxy",
+                "OPENCODE_SANDBOX_NET_BACKEND": "tun",
+            }
+        )
+        self.assert_dies(result, "invalid OPENCODE_SANDBOX_NET_BACKEND: tun")
+
+    def test_forced_slirp4netns_warns_about_egress_filter_when_available(self) -> None:
+        self.install_slirp_stub()
+        for name in ("nft", "nsenter"):
+            stub = self.stub_bin / name
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "proxy",
+                "OPENCODE_SANDBOX_NET_BACKEND": "slirp4netns",
+                "PATH": str(self.stub_bin),
+            }
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("nftables egress filter", result.stderr)
+        self.assertIn("bwrap exited before starting", result.stderr)
+
+    def test_forced_slirp4netns_backend_warns_and_proceeds(self) -> None:
+        # With slirp4netns on PATH, proxy mode gets past backend selection to
+        # bwrap; the stub exits without reporting a child pid.
+        self.install_slirp_stub()
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "proxy",
+                "OPENCODE_SANDBOX_NET_BACKEND": "slirp4netns",
+                "PATH": str(self.stub_bin),
+            }
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("bwrap exited before starting", result.stderr)
+        self.assertIn("slirp4netns network backend", result.stderr)
+        self.assertNotIn("not found in PATH", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_auto_does_not_implicitly_use_slirp4netns(self) -> None:
+        # Even with slirp4netns on PATH, auto must not select it implicitly.
+        self.install_slirp_stub()
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "proxy",
+                "OPENCODE_SANDBOX_NET_BACKEND": "auto",
+                "PATH": str(self.stub_bin),
+            }
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("OPENCODE_SANDBOX_NET_BACKEND=slirp4netns", result.stderr)
+        self.assertNotIn("bwrap exited before starting", result.stderr)
+        self.assertFalse((self.root / "argv.txt").exists())
+
+    def test_missing_opencode(self) -> None:
+        result = self.run_script(env={"OPENCODE_SANDBOX_NET": "offline"})
+        self.assert_dies(result, "opencode not found in PATH")
+
+    def test_missing_bwrap(self) -> None:
+        opencode_only = self.root / "no-bwrap-bin"
+        opencode_only.mkdir()
+        stub = opencode_only / "opencode"
+        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub.chmod(0o755)
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "offline",
+                "PATH": str(opencode_only),
+                "OPENCODE_SANDBOX_PORT": "5000",
+            }
+        )
+        self.assert_dies(result, "bwrap not found in PATH")
+
+    def test_invalid_port_value(self) -> None:
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "offline",
+                "PATH": str(self.stub_bin),
+                "OPENCODE_SANDBOX_PORT": "abc",
+            }
+        )
+        self.assert_dies(result, "invalid OPENCODE_SANDBOX_PORT: abc")
+
+    def test_out_of_range_port_is_rejected(self) -> None:
+        for value in ("70000", "0", "-1"):
+            with self.subTest(port=value):
+                result = self.run_script(
+                    env={
+                        "OPENCODE_SANDBOX_NET": "offline",
+                        "PATH": str(self.stub_bin),
+                        "OPENCODE_SANDBOX_PORT": value,
+                    }
+                )
+                self.assert_dies(result, f"invalid OPENCODE_SANDBOX_PORT: {value}")
+
+    def test_key_cannot_escape_sandbox_root(self) -> None:
+        """C1: OPENCODE_SANDBOX_KEY must never be usable as a path traversal."""
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "offline",
+                "OPENCODE_SANDBOX_KEY": "../../escaped",
+            }
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("invalid OPENCODE_SANDBOX_KEY", result.stderr)
+        self.assertFalse((self.home / ".local/escaped").exists())
+
+    def test_sandbox_state_dir_is_private(self) -> None:
+        self.run_script(
+            env={"OPENCODE_SANDBOX_NET": "offline", "OPENCODE_SANDBOX_KEY": "private-key"}
+        )
+        state = self.home / ".local/state/opencode-sandbox/private-key"
+        self.assertTrue(state.is_dir())
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(
+            (self.home / ".local/state/opencode-sandbox").stat().st_mode & 0o777, 0o700
+        )
+
+    def test_creates_expected_state_directories(self) -> None:
+        self.run_script(env={"OPENCODE_SANDBOX_NET": "offline"})
+        for relative in (
+            ".config/opencode",
+            ".local/share/opencode",
+            ".local/state/opencode",
+            ".cache/opencode",
+        ):
+            with self.subTest(relative=relative):
+                self.assertTrue((self.home / relative).is_dir())
+
+    def test_explicit_key_selects_sandbox_state_dir(self) -> None:
+        self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "offline",
+                "OPENCODE_SANDBOX_KEY": "my-project-key",
+            }
+        )
+        self.assertTrue((self.home / ".local/state/opencode-sandbox/my-project-key").is_dir())
+
+    def test_default_key_is_derived_from_project_path(self) -> None:
+        self.run_script(env={"OPENCODE_SANDBOX_NET": "offline"})
+        root = self.home / ".local/state/opencode-sandbox"
+        entries = [entry for entry in root.iterdir() if entry.is_dir()]
+        self.assertEqual(len(entries), 1, entries)
+        self.assertRegex(entries[0].name, r"^[0-9a-f]{16}$")
+
+
+E2E_STUB = '''#!/usr/bin/env python3
+import os
+import signal
+import socket
+import sys
+import urllib.error
+import urllib.request
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else "env"
+    if command == "env":
+        print("ARGV=" + " ".join(sys.argv[1:]))
+        print("SECRET=" + os.environ.get("SANDBOX_E2E_SECRET", "<unset>"))
+        print("HOME=" + os.environ.get("HOME", "<unset>"))
+        print("PATH=" + os.environ.get("PATH", "<unset>"))
+        print("HTTPS_PROXY=" + os.environ.get("HTTPS_PROXY", "<unset>"))
+        print("NO_PROXY=" + os.environ.get("NO_PROXY", "<unset>"))
+        return 0
+    if command == "connect":
+        try:
+            with socket.create_connection((sys.argv[2], int(sys.argv[3])), timeout=5):
+                print("CONNECTED")
+        except OSError as exc:
+            print("BLOCKED " + type(exc).__name__)
+        return 0
+    if command == "read-file":
+        try:
+            with open(sys.argv[2], "rb") as handle:
+                handle.read(1)
+        except OSError as exc:
+            print("UNREADABLE " + type(exc).__name__)
+        else:
+            print("READABLE")
+        return 0
+    if command == "probe-writes":
+        for path in (
+            os.path.join(os.environ.get("HOME", "/nonexistent"), "home-marker"),
+            os.path.join(os.getcwd(), "project-marker"),
+        ):
+            try:
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write("x")
+                print("WROTE " + path)
+            except OSError as exc:
+                print("FAILED %s %s" % (path, type(exc).__name__))
+        return 0
+    if command == "proxy-fetch":
+        try:
+            with urllib.request.urlopen(sys.argv[2], timeout=10) as response:
+                print("FETCHED %s" % response.status)
+        except urllib.error.HTTPError as exc:
+            print("HTTP_ERROR %s" % exc.code)
+        except Exception as exc:
+            print("FETCH_ERROR %s: %s" % (type(exc).__name__, exc))
+        return 0
+    if command == "ns-inode":
+        print("IPC_NS=" + os.readlink("/proc/self/ns/" + sys.argv[2]))
+        return 0
+    if command == "caps":
+        with open("/proc/self/status", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("CapEff:"):
+                    print("CAPEFF=" + line.split(":", 1)[1].strip())
+        return 0
+    if command == "kill-self":
+        os.kill(os.getpid(), int(sys.argv[2]))
+        return 0
+    if command == "exit":
+        return int(sys.argv[2])
+    return 64
+
+
+sys.exit(main())
+'''
+
+
+@unittest.skipUnless(E2E_ENABLED, "set OPENCODE_SANDBOX_E2E=1 to run real bwrap/pasta tests")
+@unittest.skipUnless(shutil.which("bwrap"), "bwrap not installed")
+class SandboxE2ETest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="sandbox-e2e-")
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.home = root / "home"
+        self.home.mkdir()
+        # A real installation already has ~/.config/opencode/service.json; bwrap
+        # needs it as a mountpoint because CONFIG_DIR is bound read-only.
+        config_dir = self.home / ".config/opencode"
+        config_dir.mkdir(parents=True)
+        (config_dir / "service.json").write_text(json.dumps({"password": "e2e"}), encoding="utf-8")
+        self.project = root / "project"
+        self.project.mkdir()
+        self.bin = root / "stub-bin"
+        self.bin.mkdir()
+        stub = self.bin / "opencode"
+        stub.write_text(E2E_STUB, encoding="utf-8")
+        stub.chmod(0o755)
+
+    def run_sandbox(
+        self, *args: str, mode: str = "offline", extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            "HOME": str(self.home),
+            "PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "OPENCODE_SANDBOX_NET": mode,
+        }
+        env.update(extra_env or {})
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            cwd=str(self.project),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+
+    @staticmethod
+    def output(result: subprocess.CompletedProcess[str]) -> str:
+        return f"rc={result.returncode}\nstdout={result.stdout}\nstderr={result.stderr}"
+
+    def test_e2e_offline_has_no_network(self) -> None:
+        result = self.run_sandbox("connect", "1.1.1.1", "443")
+        self.assertIn("BLOCKED", result.stdout, self.output(result))
+
+    def test_e2e_project_writable_home_ephemeral(self) -> None:
+        result = self.run_sandbox("probe-writes")
+        self.assertEqual(result.stdout.count("WROTE"), 2, self.output(result))
+        self.assertTrue((self.project / "project-marker").is_file(), self.output(result))
+        self.assertFalse((self.home / "home-marker").exists(), self.output(result))
+
+    def test_e2e_host_etc_is_not_visible(self) -> None:
+        result = self.run_sandbox("read-file", "/etc/passwd")
+        self.assertIn("UNREADABLE", result.stdout, self.output(result))
+
+    def test_e2e_exit_code_is_propagated(self) -> None:
+        result = self.run_sandbox("exit", "42")
+        self.assertEqual(result.returncode, 42, self.output(result))
+
+    def test_e2e_signal_death_maps_to_128_plus_n(self) -> None:
+        result = self.run_sandbox("kill-self", str(int(signal.SIGTERM)))
+        self.assertEqual(result.returncode, 128 + int(signal.SIGTERM), self.output(result))
+
+    def test_e2e_argv_is_passed_through(self) -> None:
+        result = self.run_sandbox("env", "alpha", "beta")
+        self.assertIn("ARGV=env alpha beta", result.stdout, self.output(result))
+
+    def test_e2e_host_env_is_not_leaked(self) -> None:
+        """H1: --clearenv keeps unrelated host variables out of the sandbox."""
+        result = self.run_sandbox("env", extra_env={"SANDBOX_E2E_SECRET": "leaked"})
+        self.assertIn("SECRET=<unset>", result.stdout, self.output(result))
+
+    def test_e2e_fresh_config_without_service_json(self) -> None:
+        """bwrap needs the ro-bound service.json mountpoint to exist."""
+        (self.home / ".config/opencode/service.json").unlink()
+        result = self.run_sandbox("env")
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertFalse((self.home / ".config/opencode/service.json").exists())
+
+    def test_e2e_capabilities_are_empty(self) -> None:
+        result = self.run_sandbox("caps")
+        self.assertIn("CAPEFF=", result.stdout, self.output(result))
+        value = int(result.stdout.split("CAPEFF=", 1)[1].strip(), 16)
+        self.assertEqual(value, 0, self.output(result))
+
+    def test_e2e_ipc_namespace_is_isolated(self) -> None:
+        host_ipc = os.readlink("/proc/self/ns/ipc")
+        result = self.run_sandbox("ns-inode", "ipc")
+        self.assertIn("IPC_NS=", result.stdout, self.output(result))
+        sandbox_ipc = result.stdout.split("IPC_NS=", 1)[1].strip()
+        self.assertNotEqual(sandbox_ipc, host_ipc, self.output(result))
+
+    @unittest.skipUnless(shutil.which("pasta"), "pasta not installed")
+    def test_e2e_proxy_mode_project_dir_is_writable(self) -> None:
+        result = self.run_sandbox("probe-writes", mode="proxy")
+        self.assertEqual(result.stdout.count("WROTE"), 2, self.output(result))
+        self.assertTrue((self.project / "project-marker").is_file(), self.output(result))
+
+    @unittest.skipUnless(shutil.which("pasta"), "pasta not installed")
+    def test_e2e_proxy_mode_capabilities_are_empty(self) -> None:
+        result = self.run_sandbox("caps", mode="proxy")
+        self.assertIn("CAPEFF=", result.stdout, self.output(result))
+        value = int(result.stdout.split("CAPEFF=", 1)[1].strip(), 16)
+        self.assertEqual(value, 0, self.output(result))
+
+    @unittest.skipUnless(shutil.which("pasta"), "pasta not installed")
+    def test_e2e_proxy_mode_sets_proxy_env(self) -> None:
+        result = self.run_sandbox("env", mode="proxy")
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("HTTPS_PROXY=http://127.0.0.1:", result.stdout, self.output(result))
+        self.assertIn("NO_PROXY=127.0.0.1,localhost,::1", result.stdout, self.output(result))
+
+    @unittest.skipUnless(shutil.which("pasta"), "pasta not installed")
+    def test_e2e_proxy_mode_denies_host_outside_allowlist(self) -> None:
+        result = self.run_sandbox(
+            "proxy-fetch",
+            "https://example.org/",
+            mode="proxy",
+            extra_env={"OPENCODE_SANDBOX_ALLOW_HOSTS": "example.com"},
+        )
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("403", result.stdout, self.output(result))
+
+    @unittest.skipUnless(shutil.which("pasta"), "pasta not installed")
+    def test_e2e_proxy_mode_blocks_direct_connections(self) -> None:
+        result = self.run_sandbox(
+            "connect", "1.1.1.1", "443", mode="proxy", extra_env={"OPENCODE_SANDBOX_ALLOW_HOSTS": "example.com"}
+        )
+        self.assertIn("BLOCKED", result.stdout, self.output(result))
+
+    # --- slirp4netns fallback backend -------------------------------------
+    # slirp4netns NATs the sandbox onto the host, so unlike pasta (splice-only)
+    # it does not by itself block direct egress; these tests cover the proxy
+    # allowlist, which still applies to proxied requests.
+    SLIRP = {"OPENCODE_SANDBOX_NET_BACKEND": "slirp4netns"}
+
+    @unittest.skipUnless(shutil.which("slirp4netns"), "slirp4netns not installed")
+    def test_e2e_slirp_proxy_mode_sets_proxy_env(self) -> None:
+        result = self.run_sandbox("env", mode="proxy", extra_env=self.SLIRP)
+        self.assertEqual(result.returncode, 0, self.output(result))
+        # slirp4netns exposes the host loopback as 10.0.2.2.
+        self.assertIn("HTTPS_PROXY=http://10.0.2.2:", result.stdout, self.output(result))
+        self.assertIn(
+            "NO_PROXY=127.0.0.1,localhost,::1", result.stdout, self.output(result)
+        )
+
+    @unittest.skipUnless(shutil.which("slirp4netns"), "slirp4netns not installed")
+    def test_e2e_slirp_proxy_mode_project_dir_is_writable(self) -> None:
+        result = self.run_sandbox("probe-writes", mode="proxy", extra_env=self.SLIRP)
+        self.assertEqual(result.stdout.count("WROTE"), 2, self.output(result))
+        self.assertTrue((self.project / "project-marker").is_file(), self.output(result))
+
+    @unittest.skipUnless(shutil.which("slirp4netns"), "slirp4netns not installed")
+    def test_e2e_slirp_proxy_mode_capabilities_are_empty(self) -> None:
+        result = self.run_sandbox("caps", mode="proxy", extra_env=self.SLIRP)
+        self.assertIn("CAPEFF=", result.stdout, self.output(result))
+        value = int(result.stdout.split("CAPEFF=", 1)[1].strip(), 16)
+        self.assertEqual(value, 0, self.output(result))
+
+    @unittest.skipUnless(shutil.which("slirp4netns"), "slirp4netns not installed")
+    @unittest.skipUnless(
+        shutil.which("nft") and shutil.which("nsenter"), "nft/nsenter not installed"
+    )
+    def test_e2e_slirp_egress_filter_blocks_host_loopback(self) -> None:
+        # A host loopback listener outside the proxy port must be unreachable.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            result = self.run_sandbox(
+                "connect", "10.0.2.2", str(port), mode="proxy", extra_env=self.SLIRP
+            )
+        self.assertIn("BLOCKED", result.stdout, self.output(result))
+
+    @unittest.skipUnless(shutil.which("slirp4netns"), "slirp4netns not installed")
+    def test_e2e_slirp_proxy_mode_denies_host_outside_allowlist(self) -> None:
+        result = self.run_sandbox(
+            "proxy-fetch",
+            "https://example.org/",
+            mode="proxy",
+            extra_env={**self.SLIRP, "OPENCODE_SANDBOX_ALLOW_HOSTS": "example.com"},
+        )
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("403", result.stdout, self.output(result))
+
+
+if __name__ == "__main__":
+    unittest.main()
