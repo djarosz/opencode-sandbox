@@ -71,15 +71,19 @@ Environment variables:
 
 Configuration files:
   The same settings can be set in YAML instead of the environment. The
-  launcher reads ~/.config/opencode-sandbox/opencode-sandbox.yaml and then
-  ./opencode-sandbox.yaml (the project file overrides the user file per key).
-  Keys are net, net_backend, allow_hosts (string or list), key, port,
-  remote_pair (bool), seccomp (bool), pass_env (string or list) and
-  tunnel_idle (number). Real OPENCODE_SANDBOX_* environment variables always
-  take precedence over file values. Unknown keys, wrong types and malformed
-  YAML are fatal. The file is parsed by a small built-in YAML-subset reader
-  (comments, scalars, block/flow lists; no nested mappings, anchors or tabs).
-  A project config file is trusted input from the project being run.
+  launcher reads ~/.config/opencode-sandbox/opencode-sandbox.yaml (all keys)
+  and then ./opencode-sandbox.yaml (project, overrides the user file per key).
+  Because the project tree is writable from inside the sandbox and may come
+  from an untrusted repository, the project file may only set port and
+  tunnel_idle; isolation-affecting keys (net, net_backend, allow_hosts, key,
+  remote_pair, seccomp, pass_env) are rejected there and must be set in the
+  user config or environment. Keys are net, net_backend, allow_hosts (string
+  or list), key, port, remote_pair (bool), seccomp (bool), pass_env (string
+  or list) and tunnel_idle (number). Real OPENCODE_SANDBOX_* environment
+  variables always take precedence over file values. Unknown keys, wrong
+  types and malformed YAML are fatal. The file is parsed by a small built-in
+  YAML-subset reader (comments, scalars, block/flow lists; no nested
+  mappings, anchors or tabs).
 
 The sandboxed process starts from a cleared environment: only HOME, PATH,
 SDKMAN_DIR, JAVA_HOME, the proxy variables and a small locale/terminal
@@ -235,7 +239,10 @@ TUNNEL_IDLE_TIMEOUT = 1800.0
 PASS_ENV_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # Forwarded names would become argv values (world-readable /proc/<pid>/cmdline).
 SENSITIVE_ENV_PATTERN = re.compile(
-    r"API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY"
+    r"API_?KEY|PRIVATE_?KEY|SECRET|PASSWORD|PASSWD|PASSPHRASE"
+    r"|CREDENTIAL|TOKEN|COOKIE|SESSION"
+    r"|(?:^|_)KEY(?:$|_)|(?:^|_)AUTH(?:$|_)|(?:^|_)CERT(?:$|_)"
+    r"|SSH_AUTH_SOCK|SSH_AGENT_PID|SSH_ASKPASS|KUBECONFIG|NETRC"
     r"|^AWS_|^GH_|^GITHUB_|^OPENAI_|^ANTHROPIC_|^OPENROUTER_",
     re.IGNORECASE,
 )
@@ -257,8 +264,9 @@ RESERVED_ENV = frozenset(
 # (user-wide) and ./opencode-sandbox.yaml (project, overrides per key),
 # parsed with a small built-in YAML-subset reader (stdlib only). Keys map to
 # the same settings as the OPENCODE_SANDBOX_* env vars; real env vars always
-# win over file values. A project config file is trusted input: the project
-# owner can already run code in the sandbox and change the launcher's flags.
+# win over file values. The project tree is writable from inside the sandbox
+# and may come from an untrusted repository, so the project config is
+# untrusted: it may only set non-isolation settings (PROJECT_CONFIG_KEYS).
 CONFIG_FILE_NAME = "opencode-sandbox.yaml"
 CONFIG_KEY_ENV: dict[str, str] = {
     "net": "OPENCODE_SANDBOX_NET",
@@ -271,9 +279,15 @@ CONFIG_KEY_ENV: dict[str, str] = {
     "pass_env": "OPENCODE_SANDBOX_PASS_ENV",
     "tunnel_idle": "OPENCODE_SANDBOX_TUNNEL_IDLE",
 }
+# Project-local config is untrusted: only settings that cannot weaken
+# isolation (port and tunnel_idle) are allowed there; network, allowlist,
+# seccomp, env passthrough, state key and remote pairing are user-config/env
+# only.
+PROJECT_CONFIG_KEYS = frozenset({"port", "tunnel_idle"})
 _YAML_INT_RE = re.compile(r"[+-]?[0-9]+")
 _YAML_FLOAT_RE = re.compile(
-    r"[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    r"[+-]?(?:(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    r"|[0-9]+[eE][+-]?[0-9]+)"
 )
 
 SDK_SHIM = """#!/usr/bin/env bash
@@ -654,7 +668,9 @@ def _parse_yaml_scalar(raw: str, source: str, lineno: int) -> object:
                 f"{source}:{lineno}: unterminated single-quoted string"
             )
         return token[1:-1].replace("''", "'")
-    if token[0] in "[{":
+    if token[0] in "[{&!":
+        raise YamlSubsetError(f"{source}:{lineno}: unsupported YAML value")
+    if token[0] == "*" and not token.startswith("*."):
         raise YamlSubsetError(f"{source}:{lineno}: unsupported YAML value")
     lowered = token.lower()
     if lowered == "true":
@@ -814,12 +830,14 @@ def _config_file_value(key: str, value: object, source: str) -> str:
     raise AssertionError(f"unhandled config key {key!r}")
 
 
-def read_sandbox_config_file(path: Path) -> dict[str, str]:
+def read_sandbox_config_file(
+    path: Path, allowed_keys: frozenset[str] | None = None
+) -> dict[str, str]:
     """Read one config file into env-var-shaped string values."""
     source = str(path)
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         die(f"cannot read config file {source}: {exc}")
     try:
         parsed = parse_sandbox_yaml(text, source)
@@ -831,6 +849,12 @@ def read_sandbox_config_file(path: Path) -> dict[str, str]:
             die(
                 f"unknown config key {key!r} in {source} "
                 f"(supported: {', '.join(CONFIG_KEY_ENV)})"
+            )
+        if allowed_keys is not None and key not in allowed_keys:
+            die(
+                f"config key {key!r} is not allowed in project config {source} "
+                f"(allowed: {', '.join(sorted(allowed_keys))}; set it in the "
+                "user config or environment)"
             )
         result[key] = _config_file_value(key, value, source)
     return result
@@ -847,8 +871,10 @@ def sandbox_config_paths(project_dir: Path, home: Path | None = None) -> list[Pa
 def load_sandbox_config(project_dir: Path, home: Path | None = None) -> dict[str, str]:
     """Merge config files; the project file overrides the user file per key."""
     merged: dict[str, str] = {}
+    project = project_dir / CONFIG_FILE_NAME
     for path in sandbox_config_paths(project_dir, home):
-        merged.update(read_sandbox_config_file(path))
+        allowed = PROJECT_CONFIG_KEYS if path == project else None
+        merged.update(read_sandbox_config_file(path, allowed_keys=allowed))
     return merged
 
 
@@ -1212,7 +1238,7 @@ class SandboxProxy:
                         )
                     else:
                         data = await reader.read(65536)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     break
                 if not data:
                     break
@@ -1248,6 +1274,7 @@ class SandboxProxy:
                 asyncio.IncompleteReadError,
                 asyncio.LimitOverrunError,
                 TimeoutError,
+                asyncio.TimeoutError,
                 OSError,
             ):
                 return
@@ -1321,7 +1348,7 @@ class SandboxProxy:
                         asyncio.open_connection(ip, PROXY_PORT), CONNECT_TIMEOUT
                     )
                     break
-                except (OSError, TimeoutError) as exc:
+                except (OSError, TimeoutError, asyncio.TimeoutError) as exc:
                     last_error = exc
 
             if server_reader is None or server_writer is None:
@@ -1354,13 +1381,41 @@ class SandboxProxy:
 
 
 def write_file_nofollow(path: Path, text: str, mode: int = 0o600) -> None:
-    """Write ``text`` without following a symlink planted at ``path``."""
+    """Write ``text`` without following symlinks at ``path`` or its parent."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open(
+            path.name,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+            mode,
+            dir_fd=dir_fd,
+        )
+    finally:
+        os.close(dir_fd)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         # fchmod keeps the permission fix on the opened inode (no path race).
         os.fchmod(handle.fileno(), mode)
         handle.write(text)
+
+
+def ensure_private_dir(path: Path) -> None:
+    """Create ``path`` and parents; require and chmod a real 0700 directory.
+
+    The final component is opened with O_DIRECTORY|O_NOFOLLOW and chmodded
+    through that fd, so a symlink planted at ``path`` is refused instead of
+    followed (which would silently chmod the link target).
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 def write_private_text(path: Path, text: str) -> None:
@@ -1570,7 +1625,7 @@ def run_bwrap_proxy(
                 continue
             try:
                 stale.unlink()
-            except FileNotFoundError:
+            except OSError:
                 pass
 
         proc = subprocess.Popen(bwrap_args, pass_fds=tuple(pass_fds))
@@ -1777,14 +1832,24 @@ def copy_file_nofollow(src: Path, dest: Path) -> None:
             raise
 
 
-def copy_config_tree(src: Path, dest: Path, skip: frozenset[str] = frozenset()) -> None:
+def copy_config_tree(
+    src: Path,
+    dest: Path,
+    skip: frozenset[str] = frozenset(),
+    _src_root: Path | None = None,
+    _dest_root: Path | None = None,
+) -> None:
     """Copy the contents of ``src`` into the existing directory ``dest``.
 
-    Only regular files, directories and symlinks are copied; sockets/FIFOs/
-    device nodes are skipped (copying one could block or fail). Any per-entry
-    ``OSError`` (a vanished or unreadable entry) is skipped, so one stray file
-    does not abort the whole copy. ``skip`` names top-level entries to omit.
+    Only regular files, directories and symlinks whose resolved target stays
+    inside the copied config tree are copied; escaping symlinks and
+    sockets/FIFOs/device nodes are skipped (copying one could block, fail, or
+    expose host paths). Any per-entry ``OSError`` (a vanished or unreadable
+    entry) is skipped, so one stray file does not abort the whole copy.
+    ``skip`` names top-level entries to omit.
     """
+    src_root = src.resolve() if _src_root is None else _src_root
+    dest_root = dest if _dest_root is None else _dest_root
     with os.scandir(src) as entries:
         for entry in entries:
             if entry.name in skip:
@@ -1792,13 +1857,24 @@ def copy_config_tree(src: Path, dest: Path, skip: frozenset[str] = frozenset()) 
             target = dest / entry.name
             try:
                 if entry.is_symlink():
-                    target.symlink_to(os.readlink(entry.path))
+                    resolved = Path(entry.path).resolve()
+                    if not resolved.is_relative_to(src_root):
+                        continue
+                    dest_target = dest_root / resolved.relative_to(src_root)
+                    target.symlink_to(
+                        os.path.relpath(dest_target, target.parent)
+                    )
                 elif entry.is_dir(follow_symlinks=False):
                     target.mkdir(mode=0o700)
-                    copy_config_tree(Path(entry.path), target)
+                    copy_config_tree(
+                        Path(entry.path),
+                        target,
+                        _src_root=src_root,
+                        _dest_root=dest_root,
+                    )
                 elif entry.is_file(follow_symlinks=False):
                     copy_file_nofollow(Path(entry.path), target)
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
 
 
@@ -1965,13 +2041,11 @@ def main() -> int:
         CACHE_DIR,
     ):
         directory.mkdir(parents=True, exist_ok=True)
-    SANDBOX_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
-    sandbox_state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     for private_dir in (SANDBOX_ROOT, sandbox_state_dir):
         try:
-            private_dir.chmod(0o700)
-        except OSError:
-            pass
+            ensure_private_dir(private_dir)
+        except OSError as exc:
+            die(f"cannot prepare private directory {private_dir}: {exc}")
     # Crash debris from earlier runs (SIGKILL skips the finally cleanup) and the
     # shared config written by older versions of this script.
     sweep_stale_files(sandbox_state_dir, ("service-config.json",), max_age=0.0)
@@ -2097,8 +2171,10 @@ def main() -> int:
     try:
         if net_mode == "proxy":
             proxy_dir = SANDBOX_ROOT / "proxy"
-            proxy_dir.mkdir(parents=True, exist_ok=True)
-            proxy_dir.chmod(0o700)
+            try:
+                ensure_private_dir(proxy_dir)
+            except OSError as exc:
+                die(f"cannot prepare proxy directory {proxy_dir}: {exc}")
             proxy_log_path = proxy_dir / f"{project_key}.log"
             rotate_proxy_log(proxy_log_path)
             sweep_stale_files(

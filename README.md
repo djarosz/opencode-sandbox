@@ -104,11 +104,16 @@ per-run password and never the host one.
 ### YAML config file
 
 Settings can also be placed in `~/.config/opencode-sandbox/opencode-sandbox.yaml`
-(user-wide) or `./opencode-sandbox.yaml` (project; overrides the user file per
-key). Real `OPENCODE_SANDBOX_*` environment variables always take precedence.
-The file is parsed with a small built-in YAML-subset reader (comments, scalars,
-booleans, ints/floats, quoted strings, block/flow lists; no nested mappings,
-anchors or tabs). Unknown keys, wrong types and malformed YAML are fatal.
+(user-wide, all keys) or `./opencode-sandbox.yaml` (project; overrides the user
+file per key). Real `OPENCODE_SANDBOX_*` environment variables always take
+precedence. Because the project tree is writable from inside the sandbox and may
+come from an untrusted repository, the project file may only set `port` and
+`tunnel_idle`; isolation-affecting keys (`net`, `net_backend`, `allow_hosts`,
+`key`, `remote_pair`, `seccomp`, `pass_env`) are rejected there and must be set
+in the user config or environment. The file is parsed with a small built-in
+YAML-subset reader (comments, scalars, booleans, ints/floats, quoted strings,
+block/flow lists; no nested mappings, anchors or tabs). Unknown keys, wrong
+types and malformed YAML are fatal.
 
 ```yaml
 net: proxy                 # proxy | offline | host
@@ -150,6 +155,10 @@ confidentiality boundary:
 - `slirp4netns` is weaker than `pasta`: it NATs the sandbox and can reach host
   loopback at `10.0.2.2` and the public internet, which the allowlist does not
   constrain unless the nftables egress filter is installed. Prefer `pasta`.
+- `./opencode-sandbox.yaml` is project-local, untrusted input: it may only set
+  `port` and `tunnel_idle`, so an untrusted repository or the sandboxed workload
+  cannot use it to weaken network, seccomp, env or remote-pair isolation on a
+  later run. Isolation-affecting settings belong in the user config or env.
 
 The correct default is **fail closed**: if the required network helper is
 missing, the launcher reports a startup failure rather than silently weakening

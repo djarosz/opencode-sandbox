@@ -4,6 +4,7 @@
     { "action": "edit", "resource": "*", "effect": "allow" },
     // { "action": "edit", "resource": "AGENTS.md", "effect": "ask" },
     { "action": "edit", "resource": "opencode.json", "effect": "ask" },
+    { "action": "edit", "resource": "opencode.jsonc", "effect": "ask" },
     { "action": "edit", "resource": ".opencode/*", "effect": "ask" },
     { "action": "shell", "resource": "python3 -m unittest discover -s tests *", "effect": "allow" },
     { "action": "shell", "resource": "cat *", "effect": "allow" },

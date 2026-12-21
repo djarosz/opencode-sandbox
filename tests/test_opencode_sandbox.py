@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr
@@ -48,9 +49,11 @@ SCRIPT = Path(__file__).resolve().parent.parent / "opencode-sandbox"
 E2E_ENABLED = os.environ.get("OPENCODE_SANDBOX_E2E") == "1"
 
 
-def load_sandbox_module():
+def load_sandbox_module() -> types.ModuleType:
     """Import the extension-less script as a module without running main()."""
-    loader = importlib.machinery.SourceFileLoader("opencode_sandbox_under_test", str(SCRIPT))
+    loader = importlib.machinery.SourceFileLoader(
+        "opencode_sandbox_under_test", str(SCRIPT)
+    )
     spec = importlib.util.spec_from_loader(loader.name, loader)
     assert spec is not None
     module = importlib.util.module_from_spec(spec)
@@ -63,7 +66,10 @@ sandbox = load_sandbox_module()
 
 
 def seccomp_instructions(data: bytes) -> list[tuple[int, int, int, int]]:
-    return [struct.unpack_from("<HBBI", data, offset) for offset in range(0, len(data), 8)]
+    return [
+        struct.unpack_from("<HBBI", data, offset)
+        for offset in range(0, len(data), 8)
+    ]
 
 
 def exchange(port: int, payload: bytes, idle_timeout: float = 5.0) -> bytes:
@@ -198,6 +204,7 @@ class IsPublicIpTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertFalse(sandbox.is_public_ip(value))
 
+
 class ProjectKeyTest(unittest.TestCase):
     def test_default_key_is_derived_from_project_dir(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -239,7 +246,14 @@ class SplitAuthorityTest(unittest.TestCase):
                 self.assertEqual(sandbox.split_authority(value), expected)
 
     def test_invalid(self) -> None:
-        for value in ("example.com", "example.com:", ":443", "[::1]", "example.com:https", ""):
+        for value in (
+            "example.com",
+            "example.com:",
+            ":443",
+            "[::1]",
+            "example.com:https",
+            "",
+        ):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     sandbox.split_authority(value)
@@ -330,7 +344,9 @@ class SeccompFilterTest(unittest.TestCase):
     def test_arch_mismatch_kills(self) -> None:
         assert self.data is not None
         insns = seccomp_instructions(self.data)
-        self.assertEqual(insns[2], (sandbox.BPF_RET, 0, 0, sandbox.SECCOMP_RET_KILL_PROCESS))
+        self.assertEqual(
+            insns[2], (sandbox.BPF_RET, 0, 0, sandbox.SECCOMP_RET_KILL_PROCESS)
+        )
 
     def test_actions_are_limited_to_known_set(self) -> None:
         assert self.data is not None
@@ -369,16 +385,24 @@ class SeccompFilterTest(unittest.TestCase):
             165,  # mount
             101,  # ptrace
             321,  # bpf
-            300 if os.uname().machine.lower() in ("x86_64", "amd64") else 262,  # fanotify_init
+            300
+            if os.uname().machine.lower() in ("x86_64", "amd64")
+            else 262,  # fanotify_init
         ):
             with self.subTest(syscall=number):
-                self.assertEqual(self.action_for(number), sandbox.SECCOMP_RET_ERRNO_EPERM)
+                self.assertEqual(
+                    self.action_for(number), sandbox.SECCOMP_RET_ERRNO_EPERM
+                )
 
     def test_io_uring_reports_enosys(self) -> None:
         for number in (425, 426, 427):
             with self.subTest(syscall=number):
-                self.assertEqual(self.action_for(number), sandbox.SECCOMP_RET_ERRNO_ENOSYS)
-        self.assertEqual(self.action_for(435), sandbox.SECCOMP_RET_ERRNO_ENOSYS)  # clone3
+                self.assertEqual(
+                    self.action_for(number), sandbox.SECCOMP_RET_ERRNO_ENOSYS
+                )
+        self.assertEqual(
+            self.action_for(435), sandbox.SECCOMP_RET_ERRNO_ENOSYS
+        )  # clone3
 
     def test_unsupported_arch_returns_none(self) -> None:
         fake = os.uname_result(["Linux", "host", "6.0", "#1", "s390x"])
@@ -421,7 +445,10 @@ class LogTailTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "log"
             path.write_text("".join(f"line{i}\n" for i in range(10)), encoding="utf-8")
-            self.assertEqual(sandbox.log_tail(path), "\nline5\nline6\nline7\nline8\nline9")
+            self.assertEqual(
+                sandbox.log_tail(path),
+                "\nline5\nline6\nline7\nline8\nline9",
+            )
 
     def test_empty_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -520,7 +547,11 @@ class WriteSandboxServiceConfigTest(unittest.TestCase):
 class ProcessHelpersTest(unittest.TestCase):
     def test_wait_maps_signal_to_128_plus_n(self) -> None:
         proc = subprocess.Popen(
-            [sys.executable, "-c", "import os,signal; os.kill(os.getpid(), signal.SIGTERM)"]
+            [
+                sys.executable,
+                "-c",
+                "import os,signal; os.kill(os.getpid(), signal.SIGTERM)",
+            ]
         )
         self.assertEqual(sandbox.wait_bwrap_process(proc), 143)
 
@@ -547,7 +578,9 @@ class ProcessHelpersTest(unittest.TestCase):
     def test_run_bwrap_propagates_exit_codes(self) -> None:
         self.assertEqual(sandbox.run_bwrap(["true"]), 0)
         self.assertEqual(sandbox.run_bwrap(["false"]), 1)
-        self.assertEqual(sandbox.run_bwrap([sys.executable, "-c", "raise SystemExit(9)"]), 9)
+        self.assertEqual(
+            sandbox.run_bwrap([sys.executable, "-c", "raise SystemExit(9)"]), 9
+        )
 
 
 class WritePrivateTextTest(unittest.TestCase):
@@ -584,6 +617,51 @@ class WritePrivateTextTest(unittest.TestCase):
         with self.assertRaises(OSError):
             sandbox.write_private_text(link, "clobbered")
         self.assertEqual(target.read_text(encoding="utf-8"), "safe")
+
+    def test_symlinked_parent_directory_is_not_followed(self) -> None:
+        victim = Path(self.tmp.name) / "victim"
+        victim.mkdir()
+        link = Path(self.tmp.name) / "link"
+        link.symlink_to(victim)
+        with self.assertRaises(OSError):
+            sandbox.write_private_text(link / "file", "clobbered")
+        self.assertFalse((victim / "file").exists())
+
+
+class EnsurePrivateDirTest(unittest.TestCase):
+    def test_creates_0700_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a" / "b"
+            sandbox.ensure_private_dir(path)
+            self.assertTrue(path.is_dir())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
+    def test_tightens_existing_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state"
+            path.mkdir(mode=0o755)
+            path.chmod(0o755)
+            sandbox.ensure_private_dir(path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
+    def test_refuses_symlink_and_does_not_chmod_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.mkdir()
+            target.chmod(0o755)
+            link = Path(tmp) / "link"
+            link.symlink_to(target)
+            with self.assertRaises(OSError):
+                sandbox.ensure_private_dir(link)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+
+    def test_refuses_existing_regular_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "file"
+            path.write_text("not a dir", encoding="utf-8")
+            with self.assertRaises(OSError):
+                sandbox.ensure_private_dir(path)
+            self.assertEqual(path.read_text(encoding="utf-8"), "not a dir")
 
 
 class RotateProxyLogTest(unittest.TestCase):
@@ -632,7 +710,7 @@ class SweepStaleFilesTest(unittest.TestCase):
 
 
 class ReadStatusLineTest(unittest.TestCase):
-    def pipe(self):
+    def pipe(self) -> tuple[int, int]:
         read_fd, write_fd = os.pipe()
         self.addCleanup(os.close, read_fd)
         self.addCleanup(os.close, write_fd)
@@ -685,7 +763,11 @@ class ReadStatusLineTest(unittest.TestCase):
 
 class WaitBwrapSupervisedTest(unittest.TestCase):
     @staticmethod
-    def fake(returncode=None, poll=None, wait_error=None):
+    def fake(
+        returncode: int | None = None,
+        poll: int | None = None,
+        wait_error: BaseException | None = None,
+    ) -> mock.Mock:
         proc = mock.Mock()
         proc.wait.return_value = returncode
         proc.poll.return_value = poll
@@ -903,7 +985,9 @@ class EgressFilterTest(unittest.TestCase):
             with redirect_stderr(stderr):
                 with self.assertRaises(SystemExit):
                     sandbox.install_slirp_egress_filter(1234, 4444, self.RESOLVED)
-        self.assertIn("failed to install the slirp4netns egress filter", stderr.getvalue())
+        self.assertIn(
+            "failed to install the slirp4netns egress filter", stderr.getvalue()
+        )
         self.assertIn("boom", stderr.getvalue())
 
     def test_timeout_is_reported(self) -> None:
@@ -914,7 +998,10 @@ class EgressFilterTest(unittest.TestCase):
             with redirect_stderr(stderr):
                 with self.assertRaises(SystemExit):
                     sandbox.install_slirp_egress_filter(1234, 4444, self.RESOLVED)
-        self.assertIn("timed out installing the slirp4netns egress filter", stderr.getvalue())
+        self.assertIn(
+            "timed out installing the slirp4netns egress filter",
+            stderr.getvalue(),
+        )
 
 
 class RemotePairTest(unittest.TestCase):
@@ -968,6 +1055,9 @@ class RemotePairTest(unittest.TestCase):
             self.assertEqual((dest / "opencode.json").read_text(encoding="utf-8"), "{}")
             self.assertEqual((dest / "sub" / "f").read_text(encoding="utf-8"), "x")
             self.assertTrue((dest / "link").is_symlink())
+            self.assertEqual(
+                (dest / "link").resolve(), (dest / "opencode.json").resolve()
+            )
             data = json.loads((dest / "service.json").read_text(encoding="utf-8"))
             self.assertEqual(data["port"], 4545)
             self.assertRegex(data["password"], r"^[0-9a-f]{64}$")
@@ -975,6 +1065,41 @@ class RemotePairTest(unittest.TestCase):
             self.assertEqual((dest / "service.json").stat().st_mode & 0o777, 0o600)
             # The directory must be writable so opencode can persist temp files.
             (dest / "service.json.2.tmp").write_text("x", encoding="utf-8")
+
+    def test_prepare_skips_symlinks_escaping_config_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            secret = root / "outside"
+            secret.write_text("host-secret", encoding="utf-8")
+            (src / "opencode.json").write_text("{}", encoding="utf-8")
+            (src / "outside-link").symlink_to(secret)
+            (src / "sub").mkdir()
+            (src / "sub" / "escape").symlink_to(secret)
+            dest = root / "dest"
+
+            sandbox.prepare_writable_config_dir(src, dest, 4545)
+
+            self.assertFalse((dest / "outside-link").exists())
+            self.assertFalse((dest / "sub" / "escape").exists())
+
+    def test_prepare_remaps_symlink_to_nested_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            (src / "sub").mkdir(parents=True)
+            (src / "sub" / "f").write_text("x", encoding="utf-8")
+            (src / "link").symlink_to(src / "sub" / "f")
+            dest = root / "dest"
+
+            sandbox.prepare_writable_config_dir(src, dest, 4545)
+
+            self.assertTrue((dest / "link").is_symlink())
+            self.assertEqual(
+                (dest / "link").resolve(), (dest / "sub" / "f").resolve()
+            )
+            self.assertEqual((dest / "link").read_text(encoding="utf-8"), "x")
 
     def test_prepare_refuses_a_symlinked_dest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1211,6 +1336,41 @@ class RunBwrapProxySlirpTest(unittest.TestCase):
             4321, 4444, ("/usr/bin/nsenter", "/usr/bin/nft")
         )
 
+    def test_stale_directory_at_log_path_is_ignored(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        go_host = root / "go"
+        net_log = root / "slirp.log"
+        net_log.mkdir()
+        status_r, status_w = os.pipe()
+        fake_bwrap = mock.Mock()
+        fake_bwrap.poll.return_value = None
+        with mock.patch.object(sandbox.subprocess, "Popen", return_value=fake_bwrap):
+            with mock.patch.object(
+                sandbox, "read_status_line", return_value='{"child-pid": 4321}\n'
+            ):
+                with mock.patch.object(
+                    sandbox, "_start_slirp", return_value=mock.Mock()
+                ):
+                    with mock.patch.object(
+                        sandbox, "wait_bwrap_supervised", return_value=0
+                    ):
+                        rc = sandbox.run_bwrap_proxy(
+                            ["bwrap"],
+                            [],
+                            status_r,
+                            status_w,
+                            backend="slirp4netns",
+                            net_bin="/usr/bin/slirp4netns",
+                            net_pidfile=None,
+                            net_log=net_log,
+                            go_host=go_host,
+                            local_port=4444,
+                        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(net_log.is_dir())
+
 
 class WaitPastaReadyTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -1339,7 +1499,11 @@ class PassthroughEnvArgsTest(unittest.TestCase):
     def test_extra_names_and_duplicates(self) -> None:
         with mock.patch.dict(
             os.environ,
-            {"MY_EXTRA": "value", "TERM": "xterm", "OPENCODE_SANDBOX_PASS_ENV": "MY_EXTRA, TERM, TERM"},
+            {
+                "MY_EXTRA": "value",
+                "TERM": "xterm",
+                "OPENCODE_SANDBOX_PASS_ENV": "MY_EXTRA, TERM, TERM",
+            },
             clear=False,
         ):
             names = sandbox.extra_passthrough_names()
@@ -1370,6 +1534,17 @@ class PassthroughEnvArgsTest(unittest.TestCase):
             "MY_PASSWORD",
             "SERVICE_CREDENTIAL",
             "DEPLOY_PRIVATE_KEY",
+            "STRIPE_KEY",
+            "GPG_KEY",
+            "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+            "KUBECONFIG",
+            "NETRC",
+            "DB_PASSPHRASE",
+            "GITHUB_AUTH",
+            "TLS_CERT",
+            "MY_COOKIE",
+            "APP_SESSION",
         ):
             with self.subTest(value=value):
                 with mock.patch.dict(
@@ -1407,6 +1582,14 @@ class SandboxConfigTest(unittest.TestCase):
         self.assertEqual(parsed["port"], 42000)
         self.assertEqual(parsed["tunnel_idle"], 0.5)
         self.assertEqual(parsed["key"], "my-key")
+        self.assertEqual(
+            sandbox.parse_sandbox_yaml("tunnel_idle: 1e3\n"),
+            {"tunnel_idle": 1000.0},
+        )
+        self.assertEqual(
+            sandbox.parse_sandbox_yaml("allow_hosts: [*.opencode.ai]\n"),
+            {"allow_hosts": ["*.opencode.ai"]},
+        )
 
     def test_empty_and_comment_only_file(self) -> None:
         self.assertEqual(sandbox.parse_sandbox_yaml("# only a comment\n\n"), {})
@@ -1423,23 +1606,55 @@ class SandboxConfigTest(unittest.TestCase):
             project.mkdir()
             self.write_file(
                 home / ".config/opencode-sandbox/opencode-sandbox.yaml",
-                "net: offline\nport: 42000\n",
+                "net: offline\nport: 42000\ntunnel_idle: 60\n",
             )
             self.write_file(
                 project / "opencode-sandbox.yaml",
-                "net: host\nkey: proj\n",
+                "port: 43000\ntunnel_idle: 120\n",
             )
             self.assertEqual(
                 sandbox.load_sandbox_config(project, home),
-                {"net": "host", "port": "42000", "key": "proj"},
+                {"net": "offline", "port": "43000", "tunnel_idle": "120"},
             )
             with mock.patch.dict(
                 sandbox.os.environ, {"OPENCODE_SANDBOX_NET": "proxy"}, clear=True
             ):
                 sandbox.apply_sandbox_config(project, home)
                 self.assertEqual(sandbox.os.environ["OPENCODE_SANDBOX_NET"], "proxy")
-                self.assertEqual(sandbox.os.environ["OPENCODE_SANDBOX_PORT"], "42000")
-                self.assertEqual(sandbox.os.environ["OPENCODE_SANDBOX_KEY"], "proj")
+                self.assertEqual(sandbox.os.environ["OPENCODE_SANDBOX_PORT"], "43000")
+                self.assertEqual(
+                    sandbox.os.environ["OPENCODE_SANDBOX_TUNNEL_IDLE"], "120"
+                )
+
+    def test_project_config_rejects_isolation_keys(self) -> None:
+        cases = {
+            "net": "host\n",
+            "net_backend": "slirp4netns\n",
+            "allow_hosts": "evil.example\n",
+            "key": "other\n",
+            "remote_pair": "true\n",
+            "seccomp": "false\n",
+            "pass_env": "EDITOR\n",
+        }
+        for key, value in cases.items():
+            with self.subTest(key=key):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    project = root / "project"
+                    project.mkdir()
+                    self.write_file(
+                        project / "opencode-sandbox.yaml", f"{key}: {value}"
+                    )
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.load_sandbox_config(project, root / "home")
+                    message = stderr.getvalue()
+                    self.assertIn(
+                        f"config key {key!r} is not allowed in project config",
+                        message,
+                    )
+                    self.assertIn("port, tunnel_idle", message)
 
     def test_empty_env_var_still_takes_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1447,7 +1662,10 @@ class SandboxConfigTest(unittest.TestCase):
             home = root / "home"
             project = root / "project"
             project.mkdir()
-            self.write_file(project / "opencode-sandbox.yaml", "key: proj\n")
+            self.write_file(
+                home / ".config/opencode-sandbox/opencode-sandbox.yaml",
+                "key: proj\n",
+            )
             with mock.patch.dict(
                 sandbox.os.environ, {"OPENCODE_SANDBOX_KEY": ""}, clear=True
             ):
@@ -1501,6 +1719,9 @@ class SandboxConfigTest(unittest.TestCase):
             "stray list item": "- a\n",
             "nested mapping": "net:\n  nested: x\n",
             "missing colon": "net offline\n",
+            "anchor": "allow_hosts: &hosts [a]\n",
+            "alias": "allow_hosts: *hosts\n",
+            "tag": "net: !!str offline\n",
         }
         for label, text in cases.items():
             with self.subTest(case=label):
@@ -1512,6 +1733,16 @@ class SandboxConfigTest(unittest.TestCase):
                         with self.assertRaises(SystemExit):
                             sandbox.read_sandbox_config_file(path)
                     self.assertIn("invalid config file", stderr.getvalue())
+
+    def test_non_utf8_config_is_fatal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "opencode-sandbox.yaml"
+            path.write_bytes(b"net: \xff\n")
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.read_sandbox_config_file(path)
+            self.assertIn("cannot read config file", stderr.getvalue())
 
     def test_unknown_key_and_wrong_types_are_fatal(self) -> None:
         cases = {
@@ -1564,7 +1795,7 @@ class _RecordingWriter:
 
 
 class PipeIdleTest(unittest.IsolatedAsyncioTestCase):
-    def proxy(self, idle_timeout: float) -> object:
+    def proxy(self, idle_timeout: float) -> sandbox.SandboxProxy:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         instance = sandbox.SandboxProxy("127.0.0.1", 0, ("x",), Path(tmp.name) / "log")
@@ -1641,7 +1872,9 @@ class BwrapArgvTest(unittest.TestCase):
         self.home = self.root / "home"
         config_dir = self.home / ".config/opencode"
         config_dir.mkdir(parents=True)
-        (config_dir / "service.json").write_text(json.dumps({"password": "host"}), encoding="utf-8")
+        (config_dir / "service.json").write_text(
+            json.dumps({"password": "host"}), encoding="utf-8"
+        )
         self.project = self.root / "project"
         self.project.mkdir()
         self.bin = self.root / "bin"
@@ -1652,7 +1885,9 @@ class BwrapArgvTest(unittest.TestCase):
             path.chmod(0o755)
         self.argv_file = self.root / "bwrap-argv.txt"
 
-    def run_script(self, extra_env: dict[str, str] | None = None):
+    def run_script(
+        self, extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
         env = {
             "HOME": str(self.home),
             "PATH": str(self.bin),
@@ -1702,7 +1937,11 @@ class BwrapArgvTest(unittest.TestCase):
 
     def config_binds(self, args: list[str]) -> list[list[str]]:
         config = str(self.home / ".config/opencode")
-        return [args[i : i + 3] for i in range(len(args) - 2) if args[i + 2] == config]
+        return [
+            args[i : i + 3]
+            for i in range(len(args) - 2)
+            if args[i + 2] == config
+        ]
 
     def test_config_dir_is_read_only_by_default(self) -> None:
         self.assertEqual(self.run_script().returncode, 0)
@@ -1725,7 +1964,9 @@ class BwrapArgvTest(unittest.TestCase):
 
     def test_extra_env_is_forwarded_only_when_requested(self) -> None:
         self.assertEqual(
-            self.run_script({"OPENCODE_SANDBOX_PASS_ENV": "MY_EXTRA", "MY_EXTRA": "v"}).returncode,
+            self.run_script(
+                {"OPENCODE_SANDBOX_PASS_ENV": "MY_EXTRA", "MY_EXTRA": "v"}
+            ).returncode,
             0,
         )
         pairs = env_pairs(self.argv())
@@ -1757,7 +1998,9 @@ class BwrapArgvTest(unittest.TestCase):
 class SandboxProxyTest(unittest.TestCase):
     """Exercises the CONNECT proxy with denial paths that need no external network."""
 
-    def start_proxy(self, patterns=("openrouter.ai",)):
+    def start_proxy(
+        self, patterns: tuple[str, ...] = ("openrouter.ai",)
+    ) -> tuple[sandbox.SandboxProxy, Path]:
         log_path = Path(self.tmp.name) / f"proxy-{time.time_ns()}.log"
         proxy = sandbox.SandboxProxy("127.0.0.1", 0, patterns, log_path)
         proxy.start()
@@ -1775,7 +2018,10 @@ class SandboxProxyTest(unittest.TestCase):
 
     def test_rejects_non_connect(self) -> None:
         proxy, log_path = self.start_proxy()
-        response = exchange(proxy.port, b"GET http://openrouter.ai/ HTTP/1.1\r\nHost: x\r\n\r\n")
+        response = exchange(
+            proxy.port,
+            b"GET http://openrouter.ai/ HTTP/1.1\r\nHost: x\r\n\r\n",
+        )
         self.assertIn(b"405 Method Not Allowed", response)
         self.assertIn("DENY method='GET'", log_path.read_text(encoding="utf-8"))
 
@@ -1789,25 +2035,37 @@ class SandboxProxyTest(unittest.TestCase):
         proxy, log_path = self.start_proxy()
         response = exchange(proxy.port, b"CONNECT openrouter.ai HTTP/1.1\r\n\r\n")
         self.assertIn(b"400 Bad Request", response)
-        self.assertIn("DENY authority='openrouter.ai'", log_path.read_text(encoding="utf-8"))
+        self.assertIn(
+            "DENY authority='openrouter.ai'",
+            log_path.read_text(encoding="utf-8"),
+        )
 
     def test_rejects_non_443_port(self) -> None:
         proxy, log_path = self.start_proxy()
         response = exchange(proxy.port, b"CONNECT openrouter.ai:8443 HTTP/1.1\r\n\r\n")
         self.assertIn(b"403 Forbidden", response)
-        self.assertIn("DENY port 'openrouter.ai':8443", log_path.read_text(encoding="utf-8"))
+        self.assertIn(
+            "DENY port 'openrouter.ai':8443",
+            log_path.read_text(encoding="utf-8"),
+        )
 
     def test_rejects_host_outside_allowlist(self) -> None:
         proxy, log_path = self.start_proxy()
         response = exchange(proxy.port, b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
         self.assertIn(b"403 Forbidden", response)
-        self.assertIn("DENY host 'example.com':443", log_path.read_text(encoding="utf-8"))
+        self.assertIn(
+            "DENY host 'example.com':443",
+            log_path.read_text(encoding="utf-8"),
+        )
 
     def test_rejects_allowlisted_host_resolving_to_loopback(self) -> None:
         proxy, log_path = self.start_proxy(patterns=("localhost",))
         response = exchange(proxy.port, b"CONNECT localhost:443 HTTP/1.1\r\n\r\n")
         self.assertIn(b"403 Forbidden", response)
-        self.assertIn("DENY no public address 'localhost'", log_path.read_text(encoding="utf-8"))
+        self.assertIn(
+            "DENY no public address 'localhost'",
+            log_path.read_text(encoding="utf-8"),
+        )
 
     def test_oversized_header_is_dropped(self) -> None:
         proxy, _log = self.start_proxy()
@@ -1853,7 +2111,9 @@ class SandboxProxyTest(unittest.TestCase):
     def test_over_limit_clients_get_503(self) -> None:
         proxy, log_path = self.start_proxy()
         with mock.patch.object(sandbox, "MAX_TUNNELS", 0):
-            response = exchange(proxy.port, b"CONNECT openrouter.ai:443 HTTP/1.1\r\n\r\n")
+            response = exchange(
+                proxy.port, b"CONNECT openrouter.ai:443 HTTP/1.1\r\n\r\n"
+            )
         self.assertIn(b"503 Service Unavailable", response)
         self.assertIn("DENY too many tunnels", log_path.read_text(encoding="utf-8"))
 
@@ -1886,7 +2146,9 @@ class CliBehaviourTest(unittest.TestCase):
         stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         stub.chmod(0o755)
 
-    def run_script(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def run_script(
+        self, *args: str, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
         base_env = {"HOME": str(self.home), "PATH": str(self.empty_bin)}
         base_env.update(env or {})
         return subprocess.run(
@@ -1898,7 +2160,9 @@ class CliBehaviourTest(unittest.TestCase):
             timeout=60,
         )
 
-    def assert_dies(self, result: subprocess.CompletedProcess[str], needle: str) -> None:
+    def assert_dies(
+        self, result: subprocess.CompletedProcess[str], needle: str
+    ) -> None:
         self.assertEqual(result.returncode, 1, msg=result.stdout + result.stderr)
         self.assertIn(needle, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
@@ -1917,7 +2181,11 @@ class CliBehaviourTest(unittest.TestCase):
     def test_state_dir_keeps_no_service_config_after_exit(self) -> None:
         result = self.run_offline_with_stub()
         self.assertEqual(result.returncode, 0, result.stderr)
-        leftovers = list((self.home / ".local/state/opencode-sandbox").rglob("service-config*"))
+        leftovers = list(
+            (self.home / ".local/state/opencode-sandbox").rglob(
+                "service-config*"
+            )
+        )
         self.assertEqual(leftovers, [])
 
     def test_existing_host_service_json_is_untouched(self) -> None:
@@ -1962,7 +2230,9 @@ class CliBehaviourTest(unittest.TestCase):
         stale.write_text("go\n", encoding="utf-8")
         old = time.time() - 2 * sandbox.STALE_MAX_AGE
         os.utime(stale, (old, old))
-        result = self.run_offline_with_stub({"OPENCODE_SANDBOX_KEY": "cafebabecafebabe"})
+        result = self.run_offline_with_stub(
+            {"OPENCODE_SANDBOX_KEY": "cafebabecafebabe"}
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((state / ".net-sync-123-456").exists())
 
@@ -2109,7 +2379,10 @@ class CliBehaviourTest(unittest.TestCase):
 
     def test_sandbox_state_dir_is_private(self) -> None:
         self.run_script(
-            env={"OPENCODE_SANDBOX_NET": "offline", "OPENCODE_SANDBOX_KEY": "private-key"}
+            env={
+                "OPENCODE_SANDBOX_NET": "offline",
+                "OPENCODE_SANDBOX_KEY": "private-key",
+            }
         )
         state = self.home / ".local/state/opencode-sandbox/private-key"
         self.assertTrue(state.is_dir())
@@ -2136,7 +2409,9 @@ class CliBehaviourTest(unittest.TestCase):
                 "OPENCODE_SANDBOX_KEY": "my-project-key",
             }
         )
-        self.assertTrue((self.home / ".local/state/opencode-sandbox/my-project-key").is_dir())
+        self.assertTrue(
+            (self.home / ".local/state/opencode-sandbox/my-project-key").is_dir()
+        )
 
     def test_default_key_is_derived_from_project_path(self) -> None:
         self.run_script(env={"OPENCODE_SANDBOX_NET": "offline"})
@@ -2147,7 +2422,21 @@ class CliBehaviourTest(unittest.TestCase):
 
     def test_project_yaml_config_is_applied(self) -> None:
         (self.root / "opencode-sandbox.yaml").write_text(
-            "net: offline\nkey: from-yaml\n", encoding="utf-8"
+            "port: 0\n", encoding="utf-8"
+        )
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NET": "offline",
+                "PATH": str(self.stub_bin),
+                "BWRAP_ARGV_OUT": str(self.root / "argv.txt"),
+            }
+        )
+        self.assert_dies(result, "invalid OPENCODE_SANDBOX_PORT: 0")
+        self.assertFalse((self.root / "argv.txt").exists())
+
+    def test_project_yaml_config_cannot_weaken_isolation(self) -> None:
+        (self.root / "opencode-sandbox.yaml").write_text(
+            "net: host\n", encoding="utf-8"
         )
         result = self.run_script(
             env={
@@ -2155,10 +2444,8 @@ class CliBehaviourTest(unittest.TestCase):
                 "BWRAP_ARGV_OUT": str(self.root / "argv.txt"),
             }
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(
-            (self.home / ".local/state/opencode-sandbox/from-yaml").is_dir()
-        )
+        self.assert_dies(result, "config key 'net' is not allowed in project config")
+        self.assertFalse((self.root / "argv.txt").exists())
 
     def test_user_yaml_config_is_applied(self) -> None:
         user_config = self.home / ".config/opencode-sandbox/opencode-sandbox.yaml"
@@ -2171,11 +2458,15 @@ class CliBehaviourTest(unittest.TestCase):
             }
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "--unshare-net",
+            (self.root / "argv.txt").read_text(encoding="utf-8").splitlines(),
+        )
 
     def test_env_overrides_yaml_config(self) -> None:
-        (self.root / "opencode-sandbox.yaml").write_text(
-            "net: offline\n", encoding="utf-8"
-        )
+        user_config = self.home / ".config/opencode-sandbox/opencode-sandbox.yaml"
+        user_config.parent.mkdir(parents=True)
+        user_config.write_text("net: offline\n", encoding="utf-8")
         result = self.run_script(
             env={
                 "OPENCODE_SANDBOX_NET": "bogus",
@@ -2196,6 +2487,18 @@ class CliBehaviourTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("unknown config key 'unknown_setting'", result.stderr)
+        self.assertFalse((self.root / "argv.txt").exists())
+
+    def test_symlinked_state_root_is_refused(self) -> None:
+        target = self.home / "symlink-target"
+        target.mkdir()
+        root = self.home / ".local/state"
+        root.mkdir(parents=True)
+        (root / "opencode-sandbox").symlink_to(target)
+        result = self.run_offline_with_stub()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("cannot prepare private directory", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
         self.assertFalse((self.root / "argv.txt").exists())
 
 
@@ -2276,7 +2579,9 @@ sys.exit(main())
 '''
 
 
-@unittest.skipUnless(E2E_ENABLED, "set OPENCODE_SANDBOX_E2E=1 to run real bwrap/pasta tests")
+@unittest.skipUnless(
+    E2E_ENABLED, "set OPENCODE_SANDBOX_E2E=1 to run real bwrap/pasta tests"
+)
 @unittest.skipUnless(shutil.which("bwrap"), "bwrap not installed")
 class SandboxE2ETest(unittest.TestCase):
     def setUp(self) -> None:
@@ -2289,7 +2594,9 @@ class SandboxE2ETest(unittest.TestCase):
         # needs it as a mountpoint because CONFIG_DIR is bound read-only.
         config_dir = self.home / ".config/opencode"
         config_dir.mkdir(parents=True)
-        (config_dir / "service.json").write_text(json.dumps({"password": "e2e"}), encoding="utf-8")
+        (config_dir / "service.json").write_text(
+            json.dumps({"password": "e2e"}), encoding="utf-8"
+        )
         self.project = root / "project"
         self.project.mkdir()
         self.bin = root / "stub-bin"
@@ -2327,7 +2634,9 @@ class SandboxE2ETest(unittest.TestCase):
     def test_e2e_project_writable_home_ephemeral(self) -> None:
         result = self.run_sandbox("probe-writes")
         self.assertEqual(result.stdout.count("WROTE"), 2, self.output(result))
-        self.assertTrue((self.project / "project-marker").is_file(), self.output(result))
+        self.assertTrue(
+            (self.project / "project-marker").is_file(), self.output(result)
+        )
         self.assertFalse((self.home / "home-marker").exists(), self.output(result))
 
     def test_e2e_host_etc_is_not_visible(self) -> None:
@@ -2340,7 +2649,9 @@ class SandboxE2ETest(unittest.TestCase):
 
     def test_e2e_signal_death_maps_to_128_plus_n(self) -> None:
         result = self.run_sandbox("kill-self", str(int(signal.SIGTERM)))
-        self.assertEqual(result.returncode, 128 + int(signal.SIGTERM), self.output(result))
+        self.assertEqual(
+            result.returncode, 128 + int(signal.SIGTERM), self.output(result)
+        )
 
     def test_e2e_argv_is_passed_through(self) -> None:
         result = self.run_sandbox("env", "alpha", "beta")
@@ -2375,7 +2686,9 @@ class SandboxE2ETest(unittest.TestCase):
     def test_e2e_proxy_mode_project_dir_is_writable(self) -> None:
         result = self.run_sandbox("probe-writes", mode="proxy")
         self.assertEqual(result.stdout.count("WROTE"), 2, self.output(result))
-        self.assertTrue((self.project / "project-marker").is_file(), self.output(result))
+        self.assertTrue(
+            (self.project / "project-marker").is_file(), self.output(result)
+        )
 
     @unittest.skipUnless(shutil.which("pasta"), "pasta not installed")
     def test_e2e_proxy_mode_capabilities_are_empty(self) -> None:
@@ -2388,8 +2701,12 @@ class SandboxE2ETest(unittest.TestCase):
     def test_e2e_proxy_mode_sets_proxy_env(self) -> None:
         result = self.run_sandbox("env", mode="proxy")
         self.assertEqual(result.returncode, 0, self.output(result))
-        self.assertIn("HTTPS_PROXY=http://127.0.0.1:", result.stdout, self.output(result))
-        self.assertIn("NO_PROXY=127.0.0.1,localhost,::1", result.stdout, self.output(result))
+        self.assertIn(
+            "HTTPS_PROXY=http://127.0.0.1:", result.stdout, self.output(result)
+        )
+        self.assertIn(
+            "NO_PROXY=127.0.0.1,localhost,::1", result.stdout, self.output(result)
+        )
 
     @unittest.skipUnless(shutil.which("pasta"), "pasta not installed")
     def test_e2e_proxy_mode_denies_host_outside_allowlist(self) -> None:
@@ -2405,7 +2722,11 @@ class SandboxE2ETest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("pasta"), "pasta not installed")
     def test_e2e_proxy_mode_blocks_direct_connections(self) -> None:
         result = self.run_sandbox(
-            "connect", "1.1.1.1", "443", mode="proxy", extra_env={"OPENCODE_SANDBOX_ALLOW_HOSTS": "example.com"}
+            "connect",
+            "1.1.1.1",
+            "443",
+            mode="proxy",
+            extra_env={"OPENCODE_SANDBOX_ALLOW_HOSTS": "example.com"},
         )
         self.assertIn("BLOCKED", result.stdout, self.output(result))
 
@@ -2420,7 +2741,9 @@ class SandboxE2ETest(unittest.TestCase):
         result = self.run_sandbox("env", mode="proxy", extra_env=self.SLIRP)
         self.assertEqual(result.returncode, 0, self.output(result))
         # slirp4netns exposes the host loopback as 10.0.2.2.
-        self.assertIn("HTTPS_PROXY=http://10.0.2.2:", result.stdout, self.output(result))
+        self.assertIn(
+            "HTTPS_PROXY=http://10.0.2.2:", result.stdout, self.output(result)
+        )
         self.assertIn(
             "NO_PROXY=127.0.0.1,localhost,::1", result.stdout, self.output(result)
         )
@@ -2429,7 +2752,9 @@ class SandboxE2ETest(unittest.TestCase):
     def test_e2e_slirp_proxy_mode_project_dir_is_writable(self) -> None:
         result = self.run_sandbox("probe-writes", mode="proxy", extra_env=self.SLIRP)
         self.assertEqual(result.stdout.count("WROTE"), 2, self.output(result))
-        self.assertTrue((self.project / "project-marker").is_file(), self.output(result))
+        self.assertTrue(
+            (self.project / "project-marker").is_file(), self.output(result)
+        )
 
     @unittest.skipUnless(shutil.which("slirp4netns"), "slirp4netns not installed")
     def test_e2e_slirp_proxy_mode_capabilities_are_empty(self) -> None:
