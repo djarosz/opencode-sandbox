@@ -72,6 +72,39 @@ def seccomp_instructions(data: bytes) -> list[tuple[int, int, int, int]]:
     ]
 
 
+def run_seccomp_filter(
+    data: bytes,
+    *,
+    nr: int,
+    arch: int,
+    args: tuple[int, ...] = (0, 0, 0, 0, 0, 0),
+) -> int:
+    """Evaluate a cBPF seccomp filter against a synthetic seccomp_data."""
+    padded = tuple(args) + (0,) * (6 - len(args))
+    seccomp_data = struct.pack("<IIQ6Q", nr, arch, 0, *padded)
+    insns = seccomp_instructions(data)
+    pc = 0
+    acc = 0
+    while True:
+        code, jt, jf, k = insns[pc]
+        if code == sandbox.BPF_LD_ABS:
+            acc = struct.unpack_from("<I", seccomp_data, k)[0]
+            pc += 1
+        elif code == sandbox.BPF_JEQ:
+            pc += 1 + (jt if acc == k else jf)
+        elif code == sandbox.BPF_JGE:
+            pc += 1 + (jt if acc >= k else jf)
+        elif code == sandbox.BPF_JA:
+            pc += 1 + k
+        elif code == sandbox.BPF_AND:
+            acc &= k
+            pc += 1
+        elif code == sandbox.BPF_RET:
+            return k
+        else:
+            raise AssertionError(f"unexpected BPF opcode {code:#x} at {pc}")
+
+
 def exchange(port: int, payload: bytes, idle_timeout: float = 5.0) -> bytes:
     """Send payload to 127.0.0.1:port and read until the peer closes."""
     chunks: list[bytes] = []
@@ -367,6 +400,101 @@ class SeccompFilterTest(unittest.TestCase):
         for domain in sandbox.SOCK_DOMAIN_ALLOWLIST:
             self.assertIn(domain, k_values)
 
+    def arch(self) -> int:
+        machine = os.uname().machine.lower()
+        if machine in ("x86_64", "amd64"):
+            return sandbox.AUDIT_ARCH_X86_64
+        if machine in ("aarch64", "arm64"):
+            return sandbox.AUDIT_ARCH_AARCH64
+        return sandbox.AUDIT_ARCH_RISCV64
+
+    def syscall(self, name: str) -> int:
+        machine = os.uname().machine.lower()
+        table = (
+            sandbox.SYSCALLS_X86_64
+            if machine in ("x86_64", "amd64")
+            else sandbox.SYSCALLS_GENERIC
+        )
+        return table[name]
+
+    def evaluate(self, nr: int, args: tuple[int, ...] = (0,) * 6) -> int:
+        assert self.data is not None
+        return run_seccomp_filter(self.data, nr=nr, arch=self.arch(), args=args)
+
+    def test_semantic_default_allow_and_blocked_syscalls(self) -> None:
+        assert self.data is not None
+        self.assertEqual(
+            run_seccomp_filter(self.data, nr=9999, arch=self.arch()),
+            sandbox.SECCOMP_RET_ALLOW,
+        )
+        for name in ("mount", "ptrace", "bpf", "unshare", "setns"):
+            with self.subTest(syscall=name):
+                self.assertEqual(
+                    self.evaluate(self.syscall(name)),
+                    sandbox.SECCOMP_RET_ERRNO_EPERM,
+                )
+        for name in ("io_uring_setup", "io_uring_enter", "clone3"):
+            with self.subTest(syscall=name):
+                self.assertEqual(
+                    self.evaluate(self.syscall(name)),
+                    sandbox.SECCOMP_RET_ERRNO_ENOSYS,
+                )
+
+    def test_semantic_arch_mismatch_and_x32_are_killed(self) -> None:
+        assert self.data is not None
+        self.assertEqual(
+            run_seccomp_filter(self.data, nr=self.syscall("mount"), arch=0xDEADBEEF),
+            sandbox.SECCOMP_RET_KILL_PROCESS,
+        )
+        if os.uname().machine.lower() in ("x86_64", "amd64"):
+            self.assertEqual(
+                self.evaluate(0x40000000 | self.syscall("mount")),
+                sandbox.SECCOMP_RET_KILL_PROCESS,
+            )
+
+    def test_semantic_socket_domain_and_type_allowlist(self) -> None:
+        socket_nr = self.syscall("socket")
+        allow = sandbox.SECCOMP_RET_ALLOW
+        eperm = sandbox.SECCOMP_RET_ERRNO_EPERM
+        cases = {
+            (1, 1): allow,  # AF_UNIX, SOCK_STREAM
+            (2, 1): allow,  # AF_INET, SOCK_STREAM
+            (10, 2): allow,  # AF_INET6, SOCK_DGRAM
+            (16, 2): allow,  # AF_NETLINK, SOCK_DGRAM
+            (2, 0x801): allow,  # SOCK_STREAM | SOCK_NONBLOCK
+            (17, 1): eperm,  # AF_PACKET
+            (2, 3): eperm,  # SOCK_RAW
+            (2, 10): eperm,  # SOCK_PACKET
+            (10, 3): eperm,  # AF_INET6, SOCK_RAW
+        }
+        for (domain, sock_type), expected in cases.items():
+            with self.subTest(domain=domain, type=sock_type):
+                self.assertEqual(
+                    self.evaluate(socket_nr, args=(domain, sock_type)),
+                    expected,
+                )
+
+    def test_semantic_clone_namespace_flags_are_denied(self) -> None:
+        clone_nr = self.syscall("clone")
+        allow = sandbox.SECCOMP_RET_ALLOW
+        eperm = sandbox.SECCOMP_RET_ERRNO_EPERM
+        self.assertEqual(self.evaluate(clone_nr), allow)
+        self.assertEqual(self.evaluate(clone_nr, args=(17,)), allow)  # SIGCHLD
+        for flag in (
+            0x10000000,  # CLONE_NEWUSER
+            0x40000000,  # CLONE_NEWNET
+            0x00020000,  # CLONE_NEWNS
+            0x02000000,  # CLONE_NEWPID
+            0x04000000,  # CLONE_NEWUTS
+            0x08000000,  # CLONE_NEWIPC
+            0x00000080,  # CLONE_NEWTIME
+        ):
+            with self.subTest(flag=hex(flag)):
+                self.assertEqual(self.evaluate(clone_nr, args=(flag,)), eperm)
+        self.assertEqual(
+            self.evaluate(clone_nr, args=(0x10000000 | 17,)), eperm
+        )
+
     def test_filter_is_deterministic(self) -> None:
         self.assertEqual(self.data, sandbox.build_seccomp_filter())
 
@@ -381,28 +509,25 @@ class SeccompFilterTest(unittest.TestCase):
         return None
 
     def test_blocked_syscalls_report_eperm(self) -> None:
-        for number in (
-            165,  # mount
-            101,  # ptrace
-            321,  # bpf
-            300
-            if os.uname().machine.lower() in ("x86_64", "amd64")
-            else 262,  # fanotify_init
-        ):
-            with self.subTest(syscall=number):
+        for name in ("mount", "ptrace", "bpf", "fanotify_init"):
+            with self.subTest(syscall=name):
                 self.assertEqual(
-                    self.action_for(number), sandbox.SECCOMP_RET_ERRNO_EPERM
+                    self.action_for(self.syscall(name)),
+                    sandbox.SECCOMP_RET_ERRNO_EPERM,
                 )
 
     def test_io_uring_reports_enosys(self) -> None:
-        for number in (425, 426, 427):
-            with self.subTest(syscall=number):
+        for name in (
+            "io_uring_setup",
+            "io_uring_enter",
+            "io_uring_register",
+            "clone3",
+        ):
+            with self.subTest(syscall=name):
                 self.assertEqual(
-                    self.action_for(number), sandbox.SECCOMP_RET_ERRNO_ENOSYS
+                    self.action_for(self.syscall(name)),
+                    sandbox.SECCOMP_RET_ERRNO_ENOSYS,
                 )
-        self.assertEqual(
-            self.action_for(435), sandbox.SECCOMP_RET_ERRNO_ENOSYS
-        )  # clone3
 
     def test_unsupported_arch_returns_none(self) -> None:
         fake = os.uname_result(["Linux", "host", "6.0", "#1", "s390x"])
@@ -1861,6 +1986,51 @@ printf '%s\\n' "$@" > "${BWRAP_ARGV_OUT:-/dev/null}"
 exit 0
 """
 
+SECCOMP_FD_STUB = f"""#!{sys.executable}
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["BWRAP_ARGV_OUT"], "w", encoding="utf-8") as out:
+    out.write("\\n".join(args) + "\\n")
+if "--seccomp" in args:
+    fd = int(args[args.index("--seccomp") + 1])
+    chunks = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    with open(os.environ["SECCOMP_PROBE_OUT"], "w", encoding="utf-8") as probe:
+        probe.write(b"".join(chunks).hex())
+sys.exit(0)
+"""
+
+BWRAP_STATUS_STUB = f"""#!{sys.executable}
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["BWRAP_ARGV_OUT"], "w", encoding="utf-8") as out:
+    out.write("\\n".join(args) + "\\n")
+if "--json-status-fd" in args:
+    fd = int(args[args.index("--json-status-fd") + 1])
+    os.write(fd, b'{{"child-pid": 12345}}\\n')
+sys.exit(0)
+"""
+
+PASTA_STUB = f"""#!{sys.executable}
+import os
+import sys
+import time
+
+args = sys.argv[1:]
+pidfile = args[args.index("--pid") + 1]
+with open(pidfile, "w", encoding="utf-8") as out:
+    out.write(str(os.getpid()))
+time.sleep(30)
+"""
+
 
 class BwrapArgvTest(unittest.TestCase):
     """Black-box inspection of the bwrap argv via a stub bwrap on PATH."""
@@ -1938,15 +2108,19 @@ class BwrapArgvTest(unittest.TestCase):
     def config_binds(self, args: list[str]) -> list[list[str]]:
         config = str(self.home / ".config/opencode")
         return [
-            args[i : i + 3]
-            for i in range(len(args) - 2)
-            if args[i + 2] == config
+            bind
+            for bind in (
+                self.bind_pairs(args, "--bind")
+                + self.bind_pairs(args, "--ro-bind")
+            )
+            if bind[2] == config
         ]
 
     def test_config_dir_is_read_only_by_default(self) -> None:
         self.assertEqual(self.run_script().returncode, 0)
         config = str(self.home / ".config/opencode")
-        self.assertIn(["--ro-bind", config, config], self.config_binds(self.argv()))
+        binds = self.config_binds(self.argv())
+        self.assertEqual(binds, [["--ro-bind", config, config]])
 
     def test_remote_pair_binds_a_writable_config_copy(self) -> None:
         result = self.run_script({"OPENCODE_SANDBOX_REMOTE_PAIR": "true"})
@@ -1961,6 +2135,130 @@ class BwrapArgvTest(unittest.TestCase):
             ),
             binds,
         )
+
+    def bind_pairs(self, args: list[str], flag: str) -> list[list[str]]:
+        width = 2 if flag == "--tmpfs" else 3
+        return [
+            args[i : i + width]
+            for i in range(len(args) - width + 1)
+            if args[i] == flag
+        ]
+
+    def test_standard_read_only_binds_and_tmpfs(self) -> None:
+        self.assertEqual(self.run_script().returncode, 0)
+        args = self.argv()
+        for bind in (
+            ["--ro-bind", "/usr", "/usr"],
+            ["--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf"],
+            ["--ro-bind-try", "/etc/hosts", "/etc/hosts"],
+            ["--ro-bind-try", "/etc/ssl", "/etc/ssl"],
+            ["--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates"],
+        ):
+            with self.subTest(bind=bind):
+                self.assertIn(bind, self.bind_pairs(args, bind[0]))
+        for tmpfs in ("/tmp", str(self.home)):
+            with self.subTest(tmpfs=tmpfs):
+                self.assertIn(["--tmpfs", tmpfs], self.bind_pairs(args, "--tmpfs"))
+        self.assertNotIn(["--bind", "/usr", "/usr"], self.bind_pairs(args, "--bind"))
+
+    def test_seccomp_filter_is_passed_to_bwrap(self) -> None:
+        expected = sandbox.build_seccomp_filter()
+        if expected is None:
+            self.skipTest("unsupported architecture")
+        probe = self.root / "seccomp-fd.txt"
+        stub = self.bin / "bwrap"
+        stub.write_text(SECCOMP_FD_STUB, encoding="utf-8")
+        stub.chmod(0o755)
+        result = self.run_script({"SECCOMP_PROBE_OUT": str(probe)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.argv()
+        self.assertIn("--seccomp", args)
+        fd_arg = args[args.index("--seccomp") + 1]
+        self.assertTrue(fd_arg.isdigit(), fd_arg)
+        # The stub read every filter byte straight from the inherited fd.
+        self.assertTrue(probe.is_file(), "bwrap stub did not run")
+        self.assertEqual(
+            probe.read_text(encoding="utf-8"), expected.hex()
+        )
+
+    def test_seccomp_can_be_disabled(self) -> None:
+        result = self.run_script({"OPENCODE_SANDBOX_SECCOMP": "0"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--seccomp", self.argv())
+
+    def test_proxy_mode_argv_isolates_user_and_sets_proxy_env(self) -> None:
+        pasta_stub = self.bin / "pasta"
+        pasta_stub.write_text(PASTA_STUB, encoding="utf-8")
+        pasta_stub.chmod(0o755)
+        bwrap_stub = self.bin / "bwrap"
+        bwrap_stub.write_text(BWRAP_STATUS_STUB, encoding="utf-8")
+        bwrap_stub.chmod(0o755)
+        result = self.run_script(
+            {
+                "OPENCODE_SANDBOX_NET": "proxy",
+                "OPENCODE_SANDBOX_ALLOW_HOSTS": "openrouter.ai",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.argv()
+        for flag in (
+            "--unshare-net",
+            "--unshare-user",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-pid",
+            "--seccomp",
+            "--json-status-fd",
+        ):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, args)
+        self.assertEqual(args[args.index("--dir") + 1], "/run")
+        pairs = env_pairs(args)
+        for name in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ):
+            with self.subTest(name=name):
+                self.assertRegex(pairs[name], r"^http://127\.0\.0\.1:\d+$")
+        self.assertEqual(pairs["HTTP_PROXY"], pairs["HTTPS_PROXY"])
+        self.assertEqual(pairs["HTTP_PROXY"], pairs["ALL_PROXY"])
+        self.assertEqual(pairs["NO_PROXY"], "127.0.0.1,localhost,::1")
+        self.assertEqual(pairs["no_proxy"], "127.0.0.1,localhost,::1")
+        self.assertEqual(args[args.index("--cap-drop") + 1], "ALL")
+        self.assertNotIn("--cap-add", args)
+        self.assertNotIn("--privileged", args)
+
+    def test_host_mode_argv_keeps_others_isolated_and_binds_resolv(self) -> None:
+        result = self.run_script({"OPENCODE_SANDBOX_NET": "host"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.argv()
+        self.assertNotIn("--unshare-net", args)
+        for flag in (
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-pid",
+            "--die-with-parent",
+            "--new-session",
+        ):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, args)
+        self.assertIn(
+            ["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"],
+            self.bind_pairs(args, "--ro-bind-try"),
+        )
+        self.assertIn(
+            ["--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"],
+            self.bind_pairs(args, "--ro-bind-try"),
+        )
+        self.assertNotIn("--unshare-user", args)
 
     def test_extra_env_is_forwarded_only_when_requested(self) -> None:
         self.assertEqual(
@@ -2067,6 +2365,15 @@ class SandboxProxyTest(unittest.TestCase):
             log_path.read_text(encoding="utf-8"),
         )
 
+    def test_rejects_bare_ip_outside_allowlist(self) -> None:
+        proxy, log_path = self.start_proxy()
+        response = exchange(proxy.port, b"CONNECT 1.1.1.1:443 HTTP/1.1\r\n\r\n")
+        self.assertIn(b"403 Forbidden", response)
+        self.assertIn(
+            "DENY host '1.1.1.1':443",
+            log_path.read_text(encoding="utf-8"),
+        )
+
     def test_oversized_header_is_dropped(self) -> None:
         proxy, _log = self.start_proxy()
         response = exchange(proxy.port, b"A" * (sandbox.MAX_HEADER + 1024))
@@ -2116,6 +2423,229 @@ class SandboxProxyTest(unittest.TestCase):
             )
         self.assertIn(b"503 Service Unavailable", response)
         self.assertIn("DENY too many tunnels", log_path.read_text(encoding="utf-8"))
+
+
+class _HandshakeReader:
+    """Minimal StreamReader for a single CONNECT handshake plus payload."""
+
+    def __init__(self, request: bytes, payload: bytes = b"") -> None:
+        self._request = request
+        self._payload = payload
+
+    async def readuntil(self, separator: bytes) -> bytes:
+        if not self._request.endswith(separator):
+            raise AssertionError("test request must end with the separator")
+        data, self._request = self._request, b""
+        return data
+
+    async def read(self, _size: int) -> bytes:
+        data, self._payload = self._payload, b""
+        return data
+
+
+class _FakeLoop:
+    def __init__(
+        self, infos: list[tuple[object, ...]] | BaseException
+    ) -> None:
+        self.infos = infos
+        self.queries: list[tuple[str, int]] = []
+
+    async def getaddrinfo(
+        self, host: str, port: int, type: int = 0
+    ) -> list[tuple[object, ...]]:
+        self.queries.append((host, port))
+        if isinstance(self.infos, BaseException):
+            raise self.infos
+        return self.infos
+
+
+class ProxyConnectSuccessTest(unittest.IsolatedAsyncioTestCase):
+    """Exercises the allow/pipe path of _handle without touching the network."""
+
+    def proxy(self) -> sandbox.SandboxProxy:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return sandbox.SandboxProxy(
+            "127.0.0.1",
+            0,
+            ("openrouter.ai",),
+            Path(tmp.name) / "proxy.log",
+        )
+
+    @staticmethod
+    def infos(*addresses: str) -> list[tuple[object, ...]]:
+        result: list[tuple[object, ...]] = []
+        for address in addresses:
+            if ":" in address:
+                family = socket.AF_INET6
+                sockaddr: tuple[object, ...] = (
+                    address,
+                    sandbox.PROXY_PORT,
+                    0,
+                    0,
+                )
+            else:
+                family = socket.AF_INET
+                sockaddr = (address, sandbox.PROXY_PORT)
+            result.append(
+                (
+                    family,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "",
+                    sockaddr,
+                )
+            )
+        return result
+
+    async def run_handle(
+        self,
+        proxy: sandbox.SandboxProxy,
+        loop: _FakeLoop,
+        open_connection: Callable[[str, int], object],
+        request: bytes = b"CONNECT openrouter.ai:443 HTTP/1.1\r\n\r\n",
+        payload: bytes = b"",
+    ) -> _RecordingWriter:
+        client_writer = _RecordingWriter()
+
+        async def fake_open(host: str, port: int) -> tuple[object, object]:
+            result = open_connection(host, port)
+            if isinstance(result, BaseException):
+                raise result
+            return result  # type: ignore[return-value]
+
+        # Patch only the module attributes _handle looks up directly. The patch
+        # relies on asyncio.wait_for resolving its loop through the untouched
+        # asyncio.events.get_running_loop, so the real test loop keeps running.
+        with mock.patch.object(
+            sandbox.asyncio, "get_running_loop", return_value=loop
+        ), mock.patch.object(
+            sandbox.asyncio, "open_connection", side_effect=fake_open
+        ):
+            reader = _HandshakeReader(request, payload)
+            await proxy._handle(reader, client_writer)  # type: ignore[arg-type]
+        return client_writer
+
+    async def test_successful_connect_pipes_both_ways_and_releases_tunnel(self) -> None:
+        proxy = self.proxy()
+        loop = _FakeLoop(self.infos("93.184.216.34"))
+        calls: list[tuple[str, int]] = []
+        server_reader = _OneShotReader([b"from-server", b""])
+        server_writer = _RecordingWriter()
+
+        def open_connection(host: str, port: int) -> object:
+            calls.append((host, port))
+            return server_reader, server_writer
+
+        client_writer = await self.run_handle(
+            proxy, loop, open_connection, payload=b"from-client"
+        )
+        # It must connect to the pre-resolved, policy-checked IP, never the name.
+        self.assertEqual(calls, [("93.184.216.34", 443)])
+        self.assertEqual(loop.queries, [("openrouter.ai", 443)])
+        self.assertEqual(
+            client_writer.written,
+            [b"HTTP/1.1 200 Connection Established\r\n\r\n", b"from-server"],
+        )
+        self.assertEqual(server_writer.written, [b"from-client"])
+        self.assertTrue(client_writer.closed)
+        self.assertTrue(server_writer.closed)
+        self.assertEqual(proxy._active_tunnels, 0)
+
+    async def test_mixed_answers_connect_only_to_public_address(self) -> None:
+        proxy = self.proxy()
+        loop = _FakeLoop(
+            self.infos(
+                "10.0.0.1",
+                "127.0.0.1",
+                "93.184.216.34",
+                "93.184.216.34",
+            )
+        )
+        calls: list[tuple[str, int]] = []
+
+        def open_connection(host: str, port: int) -> object:
+            calls.append((host, port))
+            return _OneShotReader([b""]), _RecordingWriter()
+
+        client_writer = await self.run_handle(proxy, loop, open_connection)
+        self.assertEqual(calls, [("93.184.216.34", 443)])
+        self.assertIn(b"200 Connection Established", client_writer.written[0])
+        log = proxy.log_path.read_text(encoding="utf-8")
+        self.assertIn("SKIP non-public address", log)
+        self.assertNotIn("10.0.0.1", [call[0] for call in calls])
+        self.assertEqual(proxy._active_tunnels, 0)
+
+    async def test_private_only_answers_are_denied(self) -> None:
+        proxy = self.proxy()
+        loop = _FakeLoop(self.infos("127.0.0.1"))
+        calls: list[tuple[str, int]] = []
+
+        def open_connection(host: str, port: int) -> object:
+            calls.append((host, port))
+            raise AssertionError("must not connect to a non-public address")
+
+        client_writer = await self.run_handle(proxy, loop, open_connection)
+        self.assertEqual(calls, [])
+        self.assertIn(b"403 Forbidden", client_writer.written[0])
+        self.assertIn(
+            "DENY no public address 'openrouter.ai'",
+            proxy.log_path.read_text(encoding="utf-8"),
+        )
+        self.assertEqual(proxy._active_tunnels, 0)
+
+    async def test_resolve_failure_returns_502(self) -> None:
+        proxy = self.proxy()
+        loop = _FakeLoop(OSError("dns failure"))
+        calls: list[tuple[str, int]] = []
+
+        def open_connection(host: str, port: int) -> object:
+            calls.append((host, port))
+            raise AssertionError("must not connect after a resolve failure")
+
+        client_writer = await self.run_handle(proxy, loop, open_connection)
+        self.assertEqual(calls, [])
+        self.assertIn(b"502 Bad Gateway", client_writer.written[0])
+        self.assertIn(
+            "DENY resolve 'openrouter.ai'",
+            proxy.log_path.read_text(encoding="utf-8"),
+        )
+        self.assertEqual(proxy._active_tunnels, 0)
+
+    async def test_connect_failure_returns_502(self) -> None:
+        proxy = self.proxy()
+        loop = _FakeLoop(self.infos("93.184.216.34"))
+        calls: list[tuple[str, int]] = []
+
+        def open_connection(host: str, port: int) -> object:
+            calls.append((host, port))
+            return OSError("connection refused")
+
+        client_writer = await self.run_handle(proxy, loop, open_connection)
+        self.assertEqual(calls, [("93.184.216.34", 443)])
+        self.assertIn(b"502 Bad Gateway", client_writer.written[0])
+        self.assertIn(
+            "FAIL connect 'openrouter.ai'",
+            proxy.log_path.read_text(encoding="utf-8"),
+        )
+        self.assertEqual(proxy._active_tunnels, 0)
+
+    async def test_connect_retries_next_public_address(self) -> None:
+        proxy = self.proxy()
+        loop = _FakeLoop(self.infos("93.184.216.34", "1.1.1.1"))
+        calls: list[tuple[str, int]] = []
+        server_writer = _RecordingWriter()
+
+        def open_connection(host: str, port: int) -> object:
+            calls.append((host, port))
+            if len(calls) == 1:
+                return OSError("first address unreachable")
+            return _OneShotReader([b""]), server_writer
+
+        client_writer = await self.run_handle(proxy, loop, open_connection)
+        self.assertEqual(calls, [("93.184.216.34", 443), ("1.1.1.1", 443)])
+        self.assertIn(b"200 Connection Established", client_writer.written[0])
+        self.assertEqual(proxy._active_tunnels, 0)
 
 
 class CliBehaviourTest(unittest.TestCase):
@@ -2567,6 +3097,22 @@ def main():
                 if line.startswith("CapEff:"):
                     print("CAPEFF=" + line.split(":", 1)[1].strip())
         return 0
+    if command == "seccomp":
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        # io_uring_setup: denied with ENOSYS (same number on all arches).
+        ctypes.set_errno(0)
+        result = libc.syscall(425, 0, 0)
+        print("IO_URING=%d:%d" % (result, ctypes.get_errno()))
+        # personality: denied with EPERM (x86_64 135, generic 92).
+        machine = os.uname().machine.lower()
+        number = 135 if machine in ("x86_64", "amd64") else 92
+        ctypes.set_errno(0)
+        result = libc.syscall(number, 0xFFFFFFFF)
+        print("PERSONALITY=%d:%d" % (result, ctypes.get_errno()))
+        return 0
     if command == "kill-self":
         os.kill(os.getpid(), int(sys.argv[2]))
         return 0
@@ -2674,6 +3220,15 @@ class SandboxE2ETest(unittest.TestCase):
         self.assertIn("CAPEFF=", result.stdout, self.output(result))
         value = int(result.stdout.split("CAPEFF=", 1)[1].strip(), 16)
         self.assertEqual(value, 0, self.output(result))
+
+    def test_e2e_seccomp_blocks_syscalls(self) -> None:
+        result = self.run_sandbox("seccomp")
+        self.assertEqual(result.returncode, 0, self.output(result))
+        # personality would succeed (>= 0) without the filter, so EPERM is the
+        # load-bearing assertion. io_uring_setup returning ENOSYS is only
+        # informational: kernels built without io_uring do so anyway.
+        self.assertIn("PERSONALITY=-1:1", result.stdout, self.output(result))
+        self.assertIn("IO_URING=", result.stdout, self.output(result))
 
     def test_e2e_ipc_namespace_is_isolated(self) -> None:
         host_ipc = os.readlink("/proc/self/ns/ipc")

@@ -17,7 +17,7 @@ No CI, Makefile, or packaging files. Keep it that way unless asked; keep `README
 
 ## Tests
 Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
-`README.md` → Testing. Baseline: 209 tests, 20 skipped (all E2E), ~8s. Keep green.
+`README.md` → Testing. Baseline: 226 tests, 21 skipped (all E2E), ~9s. Keep green.
 
 ## Architecture map (by region, line refs drift; re-grep names)
 - Constants / env schema: top block (`DEFAULT_ALLOW_HOSTS`, `BLOCKED_NETWORKS`, `ENV_PASSTHROUGH`, `RESERVED_ENV`, `KEY_PATTERN`, `SENSITIVE_ENV_PATTERN`); env is parsed in `main()`.
