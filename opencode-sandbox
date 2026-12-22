@@ -31,8 +31,9 @@ Environment variables:
   OPENCODE_SANDBOX_KEY
       Override the per-project key used for the sandbox state directory.
       Default: first 16 hex chars of sha256(project directory path).
-      Must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}; the key becomes a single
-      path component under ~/.local/state/opencode-sandbox.
+      Must match [A-Za-z0-9][A-Za-z0-9._-]{0,63} and must not be `identity` or
+      `proxy` (reserved launcher-owned entries under the sandbox root); the key
+      becomes a single path component under ~/.local/state/opencode-sandbox.
   OPENCODE_SANDBOX_PORT
       Port for the in-sandbox opencode server.
       Default: random free port in range 42000-49999.
@@ -44,9 +45,34 @@ Environment variables:
   OPENCODE_SANDBOX_REMOTE_PAIR
       Set to "1", "true", "yes" or "on" to let `opencode pair --remote` work
       inside the sandbox. It gives the sandbox a writable copy of CONFIG_DIR
-      (so service.json can be persisted) and adds REMOTE_PAIR_ALLOW_HOSTS to
-      the proxy allowlist. Default off; this exposes the sandbox's own server
-      to the internet and lets the sandbox modify a copy of your config tree.
+      (so service.json can be persisted), adds REMOTE_PAIR_ALLOW_HOSTS to the
+      proxy allowlist, and (unless OPENCODE_SANDBOX_IDENTITY=off) persists the
+      sandbox password, the OpenTunnel identity and the tunnel route across
+      runs so paired clients reconnect. Default off; this exposes the sandbox's
+      own server to the internet and lets the sandbox modify a copy of your
+      config tree.
+  OPENCODE_SANDBOX_IDENTITY
+      Persistence scope for remote/LAN reconnection: project (default; one
+      identity per project sandbox key), shared (one identity for all projects,
+      one active run at a time) or off (no persistence; random per-run
+      password/port). It is a scope selector, not an enablement: without
+      remote_pair or lan it is inert. The identity store lives in
+      ~/.local/state/opencode-sandbox/identity/ and is never bound into the
+      sandbox; only the OpenTunnel keys are exposed there.
+  OPENCODE_SANDBOX_LAN
+      Serve the sandbox server on the LAN through a host relay: off (default),
+      auto, auto:<port>, <ipv4>, <ipv4>:<port> or 0.0.0.0[:<port>]. Requires
+      OPENCODE_SANDBOX_NET=proxy and the pasta backend, and is mutually
+      exclusive with remote_pair. `auto` binds the discovered private IPv4 and
+      is never written back to YAML. Traffic is plain HTTP protected only by
+      the sandbox password; prefer `auto` or an explicit LAN address.
+  OPENCODE_SANDBOX_LAN_CORS
+      Space- or comma-separated http(s) origins allowed for browser clients on
+      the LAN (written as the service config `cors` array). Empty by default.
+  OPENCODE_SANDBOX_IDENTITY_RESET
+      Set to "1" to remove the selected scope's persisted password and
+      OpenTunnel identity (forcing a new password/route on the next run) while
+      keeping the held lock. Environment-only; not a YAML key.
   OPENCODE_SANDBOX_SECCOMP
       Set to "0" to disable the extra seccomp filter (enabled by default).
   OPENCODE_SANDBOX_PASS_ENV
@@ -76,20 +102,28 @@ Configuration files:
   Because the project tree is writable from inside the sandbox and may come
   from an untrusted repository, the project file may only set port and
   tunnel_idle; isolation-affecting keys (net, net_backend, allow_hosts, key,
-  remote_pair, seccomp, pass_env) are rejected there and must be set in the
-  user config or environment. Keys are net, net_backend, allow_hosts (string
-  or list), key, port, remote_pair (bool), seccomp (bool), pass_env (string
-  or list) and tunnel_idle (number). Real OPENCODE_SANDBOX_* environment
-  variables always take precedence over file values. Unknown keys, wrong
-  types and malformed YAML are fatal. The file is parsed by a small built-in
+  remote_pair, seccomp, pass_env, identity, lan, lan_cors) are rejected there
+  and must be set in the user config or environment. Keys are net,
+  net_backend, allow_hosts (string or list), key, port, remote_pair (bool),
+  seccomp (bool), pass_env (string or list), tunnel_idle (number), identity
+  (project|shared|off), lan (off|auto|<ipv4>[:port]|0.0.0.0[:port]) and
+  lan_cors (string or list). Real OPENCODE_SANDBOX_* environment variables
+  always take precedence over file values. Unknown keys, wrong types and
+  malformed YAML are fatal. The file is parsed by a small built-in
   YAML-subset reader (comments, scalars, block/flow lists; no nested
   mappings, anchors or tabs).
 
 The sandboxed process starts from a cleared environment: only HOME, PATH,
 SDKMAN_DIR, JAVA_HOME, the proxy variables and a small locale/terminal
 passthrough list (ENV_PASSTHROUGH) are forwarded; extras come from
-OPENCODE_SANDBOX_PASS_ENV. The in-sandbox service.json gets a random per-run
-password and never the host one.
+OPENCODE_SANDBOX_PASS_ENV. The in-sandbox service.json gets a sandbox-only
+password and never the host one; with a persistent identity (remote_pair or
+lan) that password is reused across runs so clients stay paired.
+
+Without remote_pair or lan the launcher creates no identity store, takes no
+identity lock, starts no LAN relay, claims no port and writes no config: the
+exposure is exactly the allowlisted outbound proxy (or offline/host network).
+LAN ingress does not widen egress; the proxy allowlist still applies.
 
 Isolation limits: this is a write-scope and network sandbox, not a
 confidentiality boundary. The workload can read (and write) the host opencode
@@ -112,6 +146,7 @@ Prefer pasta and select slirp4netns only when you accept that.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import fnmatch
 import hashlib
 import ipaddress
@@ -133,8 +168,10 @@ import tempfile
 import threading
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, NoReturn, TextIO
+from urllib.parse import urlsplit
 
 HOME = Path(os.environ.get("HOME") or Path.home())
 
@@ -166,6 +203,34 @@ REMOTE_PAIR_ALLOW_HOSTS = (
     "opentunnel.xyz *.opentunnel.xyz *.anomalyco.workers.dev"
 )
 
+# Persistent identity settings (identity/persistent-connections.md). Both
+# surfaces default to off: without remote_pair or lan the launcher creates no
+# identity store, takes no lock and writes no config.
+IDENTITY_SCOPES = ("project", "shared", "off")
+DEFAULT_IDENTITY_SCOPE = "project"
+IDENTITY_DIR_NAME = "identity"
+IDENTITY_STATE_NAME = "service.json"
+IDENTITY_LOCK_NAME = ".lock"
+OPENTUNNEL_DIR_NAME = "opentunnel"
+# `$HOME/.local/share/opentunnel` is the opencode tunnel identity location
+# (verified against opencode 2.6.7); it is bound over the ephemeral HOME.
+OPENTUNNEL_HOME_SUFFIX = Path(".local/share/opentunnel")
+# LAN surface: a host relay in front of the pasta-published loopback port.
+LAN_MAX_CONNECTIONS = 64
+LAN_UPSTREAM_RETRY = 2.0
+LAN_UPSTREAM_RETRY_INTERVAL = 0.05
+# RFC1918 only: `lan: auto` never advertises link-local, CGNAT or loopback.
+RFC1918_NETWORKS = tuple(
+    ipaddress.ip_network(value)
+    for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
+PASSWORD_PATTERN = re.compile(r"[0-9a-f]{64}")
+HOSTNAME_LABEL_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+CONFIG_PORT_COMMENT = (
+    "# Added by opencode-sandbox: persistent sandbox port.\n"
+    "# Remove or change this value to claim a different port.\n"
+)
+
 # Network helpers usable as the proxy-mode transport. "auto" requires pasta
 # (splice-only, forwards just the proxy port); slirp4netns is opt-in only.
 # Selection looks at PATH only; a broken helper fails at startup.
@@ -186,6 +251,10 @@ CONNECT_TIMEOUT = 10.0
 
 # Sandbox state key: must stay a single path component (no separators, no "..").
 KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# Top-level SANDBOX_ROOT entries owned by the launcher. A project key becomes a
+# sibling path component, so it must never collide with these (binding
+# SANDBOX_ROOT/identity into the sandbox would expose every persisted identity).
+RESERVED_KEYS = frozenset({"identity", "proxy"})
 
 # Never reachable through the proxy even if a hostname resolves there.
 # Deliberate over-blocks: 192.0.0.9/.10 are IANA-global but sit inside
@@ -231,6 +300,13 @@ ENV_PASSTHROUGH = (
 
 STATUS_TIMEOUT = 15.0
 LOG_MAX_BYTES = 1 << 20
+# Only the tail of an error log is ever needed; cap the read.
+LOG_TAIL_BYTES = 64 * 1024
+# A peer that stops accepting data must not pin a tunnel/relay slot forever.
+WRITE_STALL_TIMEOUT = 60.0
+# Sandbox-controlled JSON/config files are small; refuse oversized ones instead
+# of allocating them (memory DoS from a planted multi-GB file).
+MAX_STATE_BYTES = 1 << 20
 STALE_MAX_AGE = 24 * 60 * 60.0
 MAX_TUNNELS = 8
 # Seconds without traffic (either direction) before a tunnel is torn down;
@@ -257,6 +333,11 @@ RESERVED_ENV = frozenset(
         "HTTPS_PROXY",
         "ALL_PROXY",
         "NO_PROXY",
+        # XDG paths would move the tunnel identity off the bound HOME path.
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
     }
 )
 
@@ -278,11 +359,14 @@ CONFIG_KEY_ENV: dict[str, str] = {
     "seccomp": "OPENCODE_SANDBOX_SECCOMP",
     "pass_env": "OPENCODE_SANDBOX_PASS_ENV",
     "tunnel_idle": "OPENCODE_SANDBOX_TUNNEL_IDLE",
+    "identity": "OPENCODE_SANDBOX_IDENTITY",
+    "lan": "OPENCODE_SANDBOX_LAN",
+    "lan_cors": "OPENCODE_SANDBOX_LAN_CORS",
 }
 # Project-local config is untrusted: only settings that cannot weaken
 # isolation (port and tunnel_idle) are allowed there; network, allowlist,
-# seccomp, env passthrough, state key and remote pairing are user-config/env
-# only.
+# seccomp, env passthrough, state key, remote pairing, identity persistence and
+# LAN exposure are user-config/env only.
 PROJECT_CONFIG_KEYS = frozenset({"port", "tunnel_idle"})
 _YAML_INT_RE = re.compile(r"[+-]?[0-9]+")
 _YAML_FLOAT_RE = re.compile(
@@ -565,10 +649,12 @@ def die(message: str) -> NoReturn:
     raise SystemExit(1)
 
 
-def pick_port() -> int | None:
+def pick_port(exclude: Sequence[int] = ()) -> int | None:
     rng = random.SystemRandom()
     for _ in range(64):
         port = rng.randrange(42000, 50000)
+        if port in exclude:
+            continue
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             try:
                 sock.bind(("127.0.0.1", port))
@@ -803,11 +889,11 @@ def _config_file_value(key: str, value: object, source: str) -> str:
     def type_error(expected: str) -> NoReturn:
         die(f"invalid value for {key!r} in {source} (expected {expected})")
 
-    if key in ("net", "net_backend", "key"):
+    if key in ("net", "net_backend", "key", "identity", "lan"):
         if not isinstance(value, str):
             type_error("a string")
         return value
-    if key in ("allow_hosts", "pass_env"):
+    if key in ("allow_hosts", "pass_env", "lan_cors"):
         if isinstance(value, str):
             return value
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
@@ -896,7 +982,712 @@ def project_key_from_env(project_dir: Path) -> str:
             f"invalid OPENCODE_SANDBOX_KEY: {raw!r} "
             "(expected [A-Za-z0-9][A-Za-z0-9._-]{0,63})"
         )
+    if raw in RESERVED_KEYS:
+        die(
+            f"invalid OPENCODE_SANDBOX_KEY: {raw!r} is reserved "
+            f"({', '.join(sorted(RESERVED_KEYS))})"
+        )
     return raw
+
+
+def load_sandbox_config_parts(
+    project_dir: Path, home: Path | None = None
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Read the user and project config files separately (``(user, project)``)."""
+    base = HOME if home is None else home
+    user_path = base / ".config/opencode-sandbox" / CONFIG_FILE_NAME
+    project_path = project_dir / CONFIG_FILE_NAME
+    user = (
+        read_sandbox_config_file(user_path) if user_path.is_file() else {}
+    )
+    project = (
+        read_sandbox_config_file(project_path, allowed_keys=PROJECT_CONFIG_KEYS)
+        if project_path.is_file()
+        else {}
+    )
+    return user, project
+
+
+def selected_identity_scope() -> str:
+    """Identity persistence scope: ``project`` (default), ``shared`` or ``off``."""
+    raw = os.environ.get("OPENCODE_SANDBOX_IDENTITY", DEFAULT_IDENTITY_SCOPE)
+    if raw not in IDENTITY_SCOPES:
+        die(
+            f"invalid OPENCODE_SANDBOX_IDENTITY: {raw!r} "
+            f"(expected {'|'.join(IDENTITY_SCOPES)})"
+        )
+    return raw
+
+
+def identity_reset_requested() -> bool:
+    """True when OPENCODE_SANDBOX_IDENTITY_RESET=1 (env-only, no YAML key)."""
+    return os.environ.get("OPENCODE_SANDBOX_IDENTITY_RESET") == "1"
+
+
+@dataclass(frozen=True)
+class LanSpec:
+    """Parsed ``OPENCODE_SANDBOX_LAN`` value."""
+
+    address: str  # "auto", "0.0.0.0" or an IPv4 literal
+    port: int | None
+
+
+def _parse_port(text: str, setting: str) -> int:
+    if not text.isdigit():
+        die(f"invalid {setting}: {text!r} (expected 1-65535)")
+    port = int(text)
+    if not 1 <= port <= 65535:
+        die(f"invalid {setting}: {text!r} (expected 1-65535)")
+    return port
+
+
+def parse_lan_spec(value: str) -> LanSpec | None:
+    """Parse a LAN setting; ``None`` means off. Invalid values are fatal."""
+    raw = value.strip()
+    if raw in ("", "off"):
+        return None
+    expected = "off|auto|<ipv4>[:port]|0.0.0.0[:port]"
+    if raw == "auto":
+        return LanSpec("auto", None)
+    if raw.startswith("auto:"):
+        return LanSpec("auto", _parse_port(raw[5:], "OPENCODE_SANDBOX_LAN"))
+    address, separator, port_text = raw.rpartition(":")
+    if separator:
+        if ":" in address:
+            die(f"invalid OPENCODE_SANDBOX_LAN: {value!r} (expected {expected})")
+        port = _parse_port(port_text, "OPENCODE_SANDBOX_LAN")
+    else:
+        address, port = raw, None
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        die(f"invalid OPENCODE_SANDBOX_LAN: {value!r} (expected {expected})")
+    if not isinstance(parsed, ipaddress.IPv4Address):
+        die(f"invalid OPENCODE_SANDBOX_LAN: {value!r} (expected an IPv4 address)")
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((address, 0))
+    except OSError as exc:
+        die(f"invalid OPENCODE_SANDBOX_LAN: {value!r} (not bindable: {exc})")
+    if address == "127.0.0.1":
+        print(
+            "warning: OPENCODE_SANDBOX_LAN=127.0.0.1 is not a LAN address; "
+            "LAN clients cannot connect to the sandbox",
+            file=sys.stderr,
+        )
+    return LanSpec(address, port)
+
+
+def _is_private_ipv4(value: str) -> bool:
+    try:
+        parsed = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return isinstance(parsed, ipaddress.IPv4Address) and any(
+        parsed in network for network in RFC1918_NETWORKS
+    )
+
+
+def _default_route_ipv4() -> str | None:
+    """Local address the default route would use (UDP connect sends nothing)."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))
+        return probe.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        probe.close()
+
+
+def _interface_ipv4(name: str) -> str | None:
+    """IPv4 address of one interface via SIOCGIFADDR (Linux)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            request = struct.pack("256s", name[:15].encode("utf-8"))
+            reply = fcntl.ioctl(probe.fileno(), 0x8915, request)
+        except OSError:
+            return None
+    return socket.inet_ntoa(reply[20:24])
+
+
+def interface_addresses() -> list[tuple[str, str]]:
+    """``(interface, ipv4)`` for interfaces with an IPv4 address."""
+    try:
+        names = socket.if_nameindex()
+    except OSError:
+        return []
+    result: list[tuple[str, str]] = []
+    for _index, name in names:
+        address = _interface_ipv4(name)
+        if address:
+            result.append((name, address))
+    return result
+
+
+def discover_lan_ip() -> str | None:
+    """Private non-loopback IPv4 for ``lan: auto``; ``None`` when unavailable."""
+    route_ip = _default_route_ipv4()
+    interfaces = interface_addresses()
+    if route_ip and _is_private_ipv4(route_ip):
+        route_interface = next(
+            (name for name, address in interfaces if address == route_ip), None
+        )
+        if route_interface is None or route_interface != "lo":
+            return route_ip
+    for name, address in interfaces:
+        if name != "lo" and _is_private_ipv4(address):
+            return address
+    return None
+
+
+def resolve_lan_address(spec: LanSpec) -> str:
+    """Concrete bind address for a LAN spec (resolves ``auto``)."""
+    if spec.address != "auto":
+        return spec.address
+    address = discover_lan_ip()
+    if address is None:
+        die(
+            "OPENCODE_SANDBOX_LAN=auto found no private IPv4 LAN address; "
+            "set it explicitly"
+        )
+    return address
+
+
+def lan_pairing_addresses(address: str) -> list[str]:
+    """Addresses to advertise for a LAN bind (all private IPv4s for 0.0.0.0)."""
+    if address != "0.0.0.0":
+        return [address]
+    addresses = [
+        ip
+        for name, ip in interface_addresses()
+        if name != "lo" and _is_private_ipv4(ip)
+    ]
+    route_ip = _default_route_ipv4()
+    if route_ip in addresses:
+        addresses.remove(route_ip)
+        addresses.insert(0, route_ip)
+    return addresses
+
+
+def print_lan_pairing(address: str, port: int, cors: Sequence[str]) -> None:
+    """Print the stable LAN URL and the in-sandbox pairing command."""
+    addresses = lan_pairing_addresses(address)
+    if not addresses:
+        print(
+            "warning: LAN access is bound to 0.0.0.0 but no private IPv4 "
+            "address was found to advertise; use the host address explicitly",
+            file=sys.stderr,
+        )
+    for ip in addresses:
+        url = f"http://{ip}:{port}"
+        print(f"LAN: {url}", file=sys.stderr)
+        print(
+            f"Pair inside the sandbox: opencode pair --url {url}",
+            file=sys.stderr,
+        )
+    if not cors:
+        print(
+            "hint: browser clients need OPENCODE_SANDBOX_LAN_CORS set to "
+            "their origin",
+            file=sys.stderr,
+        )
+
+
+def _valid_origin_host(host: str) -> bool:
+    """True for an IP literal or a DNS hostname usable in a CORS origin."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return valid_hostname(host)
+    return True
+
+
+def parse_lan_cors(value: str) -> list[str]:
+    """Parse and validate ``lan_cors`` origins (HTTP(S) origins, no paths)."""
+    origins: list[str] = []
+    for origin in split_patterns(value):
+        try:
+            parts = urlsplit(origin)
+        except ValueError:
+            die(
+                f"invalid OPENCODE_SANDBOX_LAN_CORS origin: {origin!r} "
+                "(expected http(s)://host[:port] without a path or credentials)"
+            )
+        try:
+            _port = parts.port
+        except ValueError:
+            _port = None
+        hostname = parts.hostname
+        if (
+            origin == "*"
+            or parts.scheme not in ("http", "https")
+            or hostname is None
+            or not _valid_origin_host(hostname)
+            or parts.username is not None
+            or parts.password is not None
+            or parts.path not in ("", "/")
+            or parts.query
+            or parts.fragment
+            or (":" in parts.netloc and _port is None)
+            or _port == 0
+        ):
+            die(
+                f"invalid OPENCODE_SANDBOX_LAN_CORS origin: {origin!r} "
+                "(expected http(s)://host[:port] without a path or credentials)"
+            )
+        # Scheme and host are case-insensitive for browsers; normalize so
+        # duplicates differing only in case are stored once.
+        normalized = f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+        if normalized not in origins:
+            origins.append(normalized)
+    return origins
+
+
+def valid_hostname(value: str) -> bool:
+    """True for a DNS hostname (lowercase labels, length <= 253)."""
+    if not value or len(value) > 253 or value.endswith("."):
+        return False
+    return all(
+        HOSTNAME_LABEL_PATTERN.fullmatch(label) for label in value.split(".")
+    )
+
+
+def _open_regular_at(dir_fd: int, name: str) -> int:
+    """Open one regular file relative to ``dir_fd`` without following symlinks.
+
+    ``O_NONBLOCK`` makes a sandbox-planted FIFO fail (ENXIO) instead of blocking
+    the launcher forever; ``S_ISREG`` rejects every other non-regular type and
+    an oversized file fails closed before it is read into memory.
+    """
+    fd = os.open(
+        name,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        dir_fd=dir_fd,
+    )
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{name}: not a regular file")
+        if info.st_size > MAX_STATE_BYTES:
+            raise OSError(f"{name}: file is too large")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_regular_fd(fd: int, name: str) -> str:
+    """Read at most ``MAX_STATE_BYTES`` from an open regular file."""
+    chunks: list[bytes] = []
+    remaining = MAX_STATE_BYTES + 1
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > MAX_STATE_BYTES:
+        raise OSError(f"{name}: file is too large")
+    return data.decode("utf-8")
+
+
+def _read_nofollow_at(dir_fd: int, name: str) -> str:
+    """Read a regular file relative to ``dir_fd`` (no-follow, size-capped)."""
+    fd = _open_regular_at(dir_fd, name)
+    try:
+        return _read_regular_fd(fd, name)
+    finally:
+        os.close(fd)
+
+
+def read_nofollow_text(path: Path) -> str:
+    """Read a regular file without following a symlink at the final component.
+
+    Used for launcher/project files (identity state, per-run service config and
+    the project YAML); the sandbox-controlled OpenTunnel tree uses
+    ``_read_nofollow_at`` with a directory fd instead.
+    """
+    parent_fd = os.open(
+        path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    try:
+        return _read_nofollow_at(parent_fd, path.name)
+    finally:
+        os.close(parent_fd)
+
+
+def identity_dir_path(scope: str, project_key: str) -> Path:
+    """Persistent identity directory for a scope (``project-<key>``/``shared``)."""
+    name = "shared" if scope == "shared" else f"project-{project_key}"
+    return SANDBOX_ROOT / IDENTITY_DIR_NAME / name
+
+
+def _identity_error(path: Path, reason: str) -> NoReturn:
+    die(
+        f"invalid identity state at {path}: {reason}; "
+        "set OPENCODE_SANDBOX_IDENTITY_RESET=1 to re-pair"
+    )
+
+
+def load_identity_state(path: Path) -> dict[str, object]:
+    """Load and validate the launcher-owned persisted identity (missing = {})."""
+    try:
+        text = read_nofollow_text(path)
+    except FileNotFoundError:
+        return {}
+    except UnicodeDecodeError:
+        _identity_error(path, "not valid UTF-8")
+    except OSError as exc:
+        _identity_error(path, f"cannot read ({exc})")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        _identity_error(path, f"malformed JSON ({exc.msg})")
+    except RecursionError:
+        _identity_error(path, "JSON nesting is too deep")
+    if not isinstance(data, dict):
+        _identity_error(path, "expected a JSON object")
+    for key in data:
+        if key not in {"password", "remote", "remoteAccepted"}:
+            _identity_error(path, f"unexpected field {key!r}")
+    password = data.get("password")
+    if password is not None and (
+        not isinstance(password, str) or not PASSWORD_PATTERN.fullmatch(password)
+    ):
+        _identity_error(path, "password must be 64 lowercase hex characters")
+    remote = data.get("remote")
+    if remote is not None:
+        if not isinstance(remote, dict) or set(remote) != {"route"}:
+            _identity_error(path, "remote must be an object with a route")
+        route = remote.get("route")
+        if not isinstance(route, str) or not valid_hostname(route):
+            _identity_error(path, "remote route is not a valid hostname")
+    accepted = data.get("remoteAccepted")
+    if accepted is not None and not isinstance(accepted, bool):
+        _identity_error(path, "remoteAccepted must be a boolean")
+    return data
+
+
+def write_identity_state(path: Path, data: dict[str, object]) -> None:
+    """Atomically replace the persisted identity (0600, temp file + rename)."""
+    text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    dir_fd = os.open(
+        path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    try:
+        temporary = f".{path.name}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(
+                temporary,
+                path.name,
+                src_dir_fd=dir_fd,
+                dst_dir_fd=dir_fd,
+            )
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
+
+
+def acquire_identity_lock(lock_path: Path, scope_label: str) -> int:
+    """Take the non-blocking scope lock; dies fast when another run holds it."""
+    try:
+        fd = os.open(
+            lock_path,
+            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+        )
+    except OSError as exc:
+        die(f"cannot open the {scope_label} identity lock {lock_path}: {exc}")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{lock_path}: not a regular file")
+    except OSError as exc:
+        os.close(fd)
+        die(f"cannot open the {scope_label} identity lock {lock_path}: {exc}")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        die(
+            f"another opencode-sandbox run holds the {scope_label} identity "
+            f"lock; wait for it to exit, use OPENCODE_SANDBOX_KEY=<other> for "
+            "an independent identity, or set OPENCODE_SANDBOX_IDENTITY=off for "
+            f"a non-persistent session ({exc})"
+        )
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return fd
+
+
+def reset_identity(identity_dir: Path, *, recreate_tunnel: bool) -> None:
+    """Drop the persisted identity and tunnel keys, keeping the held lock."""
+    remove_path(identity_dir / IDENTITY_STATE_NAME)
+    remove_path(identity_dir / OPENTUNNEL_DIR_NAME)
+    if recreate_tunnel:
+        ensure_private_dir(identity_dir / OPENTUNNEL_DIR_NAME)
+
+
+def _tunnel_profile_hostname(profile_fd: int) -> str | None:
+    for name in ("tunnel.json", "pending.json"):
+        try:
+            text = _read_nofollow_at(profile_fd, name)
+        except (OSError, UnicodeDecodeError):
+            continue
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(data, dict):
+            hostname = data.get("hostname")
+            if isinstance(hostname, str) and valid_hostname(hostname):
+                return hostname
+    return None
+
+
+def derive_remote_route(
+    opentunnel_dir: Path, persisted_route: str | None
+) -> str | None:
+    """Tunnel hostname to inject as ``remote.route``; ``None`` when absent.
+
+    ``opentunnel/*/tunnel.json`` is sandbox-writable, so every component below
+    the launcher-owned ``opentunnel`` directory is opened with
+    ``O_NOFOLLOW``/``O_DIRECTORY`` and its shape is validated. A missing
+    identity never yields a stale route (which would make ``pair --remote``
+    wait and fail).
+    """
+    try:
+        root_fd = os.open(
+            opentunnel_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+    except OSError:
+        return None
+    profiles: list[tuple[str, str]] = []
+    try:
+        try:
+            with os.scandir(root_fd) as entries:
+                names = sorted(
+                    entry.name
+                    for entry in entries
+                    if entry.is_dir(follow_symlinks=False)
+                )
+        except OSError:
+            return None
+        for name in names:
+            try:
+                profile_fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                    dir_fd=root_fd,
+                )
+            except OSError:
+                continue
+            try:
+                if not stat.S_ISDIR(os.fstat(profile_fd).st_mode):
+                    continue
+                hostname = _tunnel_profile_hostname(profile_fd)
+            except OSError:
+                hostname = None
+            finally:
+                os.close(profile_fd)
+            if hostname is not None:
+                profiles.append((name, hostname))
+    finally:
+        os.close(root_fd)
+    if not profiles:
+        return None
+    if persisted_route is not None:
+        for _name, hostname in profiles:
+            if hostname == persisted_route:
+                return hostname
+    default_hostname = next(
+        (hostname for name, hostname in profiles if name == "default"), None
+    )
+    if default_hostname is not None:
+        if len(profiles) > 1:
+            print(
+                "warning: several OpenTunnel profiles exist; using the "
+                "'default' profile",
+                file=sys.stderr,
+            )
+        return default_hostname
+    if len(profiles) > 1:
+        print(
+            "warning: several OpenTunnel profiles exist; using the first "
+            f"({profiles[0][0]!r})",
+            file=sys.stderr,
+        )
+    return profiles[0][1]
+
+
+def extract_remote_identity(
+    path: Path, identity_hostname: str | None
+) -> dict[str, object] | None:
+    """Validate the sandbox-written ``remote`` fields after a run.
+
+    The sandbox controls this file, so only a well-formed ``remote.route`` that
+    matches the identity hostname is accepted. When no identity hostname was
+    known at startup, the route is not extracted (the next run derives it from
+    ``tunnel.json``). Password, port, hostname, cors and env are never extracted.
+    """
+    if identity_hostname is None:
+        return None
+    try:
+        data = json.loads(read_nofollow_text(path))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    remote = data.get("remote")
+    if not isinstance(remote, dict) or set(remote) != {"route"}:
+        return None
+    route = remote.get("route")
+    if not isinstance(route, str) or not valid_hostname(route):
+        return None
+    if route != identity_hostname:
+        return None
+    accepted = data.get("remoteAccepted")
+    if not isinstance(accepted, bool):
+        accepted = True
+    return {"remote": {"route": route}, "remoteAccepted": accepted}
+
+
+def claim_config_port(path: Path, port: int, create_mode: int) -> bool:
+    """Append a persistent ``port:`` to a config file; no-op if one exists.
+
+    Existing text and comments are preserved. The parent directory is opened
+    with ``O_NOFOLLOW`` and the append is written and renamed through that fd,
+    so a swapped parent path cannot redirect the write. Raises ``OSError`` on a
+    symlink, unreadable/read-only/oversized file or parse failure so the caller
+    can fail (LAN) or warn.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    parent_fd = os.open(
+        path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    try:
+        # Serialize claims in the same directory: two first runs with different
+        # keys must not both append to the shared project YAML.
+        deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                fcntl.flock(parent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise OSError(
+                        f"{path}: another process is claiming the port"
+                    ) from exc
+                time.sleep(0.01)
+        try:
+            fd = _open_regular_at(parent_fd, path.name)
+        except FileNotFoundError:
+            text = ""
+            original: str | None = None
+            mode = create_mode
+        else:
+            try:
+                info = os.fstat(fd)
+                mode = stat.S_IMODE(info.st_mode)
+                if mode & 0o222 == 0:
+                    raise OSError(f"{path} is not writable")
+                if info.st_nlink != 1:
+                    raise OSError(
+                        f"{path}: refusing to rewrite a hard-linked config file"
+                    )
+                try:
+                    text = _read_regular_fd(fd, path.name)
+                except UnicodeDecodeError as exc:
+                    raise OSError(f"{path}: not valid UTF-8") from exc
+            finally:
+                os.close(fd)
+            original = text
+            try:
+                parsed = parse_sandbox_yaml(text, str(path))
+            except YamlSubsetError as exc:
+                raise OSError(str(exc)) from exc
+            if "port" in parsed:
+                return False
+        if text and not text.endswith("\n"):
+            text += "\n"
+        updated = text + CONFIG_PORT_COMMENT + f"port: {port}\n"
+        # A foreign writer (the sandbox does not take the claim lock) must not
+        # be silently clobbered; abort if the file changed since we read it.
+        try:
+            current = _read_nofollow_at(parent_fd, path.name)
+        except FileNotFoundError:
+            current = None
+        if current != original:
+            if current is not None:
+                try:
+                    if "port" in parse_sandbox_yaml(current, str(path)):
+                        return False
+                except YamlSubsetError:
+                    pass
+            raise OSError(f"{path} changed while claiming the port")
+        temporary = f".{path.name}.{secrets.token_hex(8)}.tmp"
+        tmp_fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=parent_fd,
+        )
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+                tmp_fd = -1
+                os.fchmod(handle.fileno(), mode)
+                handle.write(updated)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(
+                temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd
+            )
+            try:
+                os.fsync(parent_fd)
+            except OSError:
+                pass
+        except BaseException:
+            try:
+                os.unlink(temporary, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+        return True
+    finally:
+        os.close(parent_fd)
+
+
+def port_is_free(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind((host, port))
+        except OSError:
+            return False
+    return True
 
 
 def extra_passthrough_names() -> list[str]:
@@ -1095,6 +1886,13 @@ def split_authority(authority: str) -> tuple[str, int]:
     return host, int(port)
 
 
+def drain_timeout(idle_timeout: float) -> float:
+    """Bound on a blocked ``writer.drain()`` (idle timeout or stall cap)."""
+    if idle_timeout:
+        return min(idle_timeout, WRITE_STALL_TIMEOUT)
+    return WRITE_STALL_TIMEOUT
+
+
 class SandboxProxy:
     """Allowlisted HTTPS CONNECT proxy listening on host loopback TCP.
 
@@ -1244,7 +2042,12 @@ class SandboxProxy:
                     break
                 activity[0] = time.monotonic()
                 writer.write(data)
-                await writer.drain()
+                try:
+                    await asyncio.wait_for(
+                        writer.drain(), drain_timeout(self.idle_timeout)
+                    )
+                except (TimeoutError, asyncio.TimeoutError):
+                    break
         except (ConnectionError, OSError, asyncio.IncompleteReadError):
             pass
         finally:
@@ -1380,6 +2183,208 @@ class SandboxProxy:
                         pass
 
 
+class LanRelay:
+    """Raw TCP relay from the host LAN address to the pasta-published port.
+
+    The sandbox server binds ``127.0.0.1:<lan_port>`` in its own netns; pasta
+    publishes it on host ``127.0.0.1:<publish_port>``. This relay is what LAN
+    clients connect to, and it only ever forwards to that fixed upstream, so it
+    is not an open proxy. It does not authenticate: the sandbox server's Basic
+    password is the only access control, and LAN traffic is plain HTTP.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        upstream_port: int,
+        log_path: Path,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.upstream_port = upstream_port
+        self.log_path = log_path
+        self._thread = threading.Thread(
+            target=self._run, name="lan-relay", daemon=True
+        )
+        self._ready = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._error: BaseException | None = None
+        self._log_handle: TextIO | None = None
+        self._active = 0
+        self.idle_timeout = tunnel_idle_timeout()
+
+    def start(self) -> None:
+        self._thread.start()
+        if not self._ready.wait(timeout=5):
+            raise RuntimeError("timeout waiting for the LAN relay to start")
+        if self._error is not None:
+            raise RuntimeError(
+                f"LAN relay failed to start: {self._error}"
+            ) from self._error
+
+    def stop(self) -> None:
+        if self._loop is not None and self._stop_event is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._stop_event.set)
+            except RuntimeError:
+                pass
+        if self._thread.is_alive():
+            self._thread.join(timeout=2)
+
+    def _run(self) -> None:
+        try:
+            asyncio.run(self._serve())
+        except BaseException as exc:  # surface startup failures to start()
+            self._error = exc
+            self._ready.set()
+        finally:
+            handle = self._log_handle
+            self._log_handle = None
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+
+    async def _serve(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._stop_event = asyncio.Event()
+        try:
+            fd = os.open(
+                self.log_path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+                0o600,
+            )
+            self._log_handle = os.fdopen(fd, "a", encoding="utf-8")
+        except OSError:
+            self._log_handle = None
+        server = await asyncio.start_server(self._handle, self.host, self.port)
+        sockets = server.sockets or ()
+        if sockets:
+            self.port = sockets[0].getsockname()[1]
+        self._ready.set()
+        async with server:
+            await self._stop_event.wait()
+
+    def _log(self, message: str) -> None:
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n"
+        handle = self._log_handle
+        try:
+            if handle is not None:
+                handle.write(line)
+                handle.flush()
+            else:
+                fd = os.open(
+                    self.log_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+                    0o600,
+                )
+                with os.fdopen(fd, "a", encoding="utf-8") as log_file:
+                    log_file.write(line)
+        except (OSError, ValueError):
+            pass
+
+    async def _open_upstream(
+        self,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        deadline = time.monotonic() + LAN_UPSTREAM_RETRY
+        while True:
+            try:
+                return await asyncio.open_connection(
+                    "127.0.0.1", self.upstream_port
+                )
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                await asyncio.sleep(LAN_UPSTREAM_RETRY_INTERVAL)
+
+    async def _pipe(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        activity: list[float],
+    ) -> int:
+        total = 0
+        try:
+            while True:
+                try:
+                    if self.idle_timeout:
+                        remaining = (
+                            activity[0] + self.idle_timeout - time.monotonic()
+                        )
+                        if remaining <= 0:
+                            break
+                        data = await asyncio.wait_for(
+                            reader.read(65536), remaining
+                        )
+                    else:
+                        data = await reader.read(65536)
+                except (TimeoutError, asyncio.TimeoutError):
+                    break
+                if not data:
+                    break
+                activity[0] = time.monotonic()
+                writer.write(data)
+                total += len(data)
+                try:
+                    await asyncio.wait_for(
+                        writer.drain(), drain_timeout(self.idle_timeout)
+                    )
+                except (TimeoutError, asyncio.TimeoutError):
+                    break
+        except (ConnectionError, OSError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+        return total
+
+    async def _handle(
+        self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
+    ) -> None:
+        peer = client_writer.get_extra_info("peername")
+        if self._active >= LAN_MAX_CONNECTIONS:
+            self._log(f"DENY peer={peer!r} too many connections")
+            try:
+                client_writer.close()
+            except Exception:
+                pass
+            return
+        self._active += 1
+        upstream_writer: asyncio.StreamWriter | None = None
+        try:
+            self._log(f"CONNECT peer={peer!r}")
+            try:
+                upstream_reader, upstream_writer = await self._open_upstream()
+            except OSError as exc:
+                self._log(f"FAIL upstream unavailable: {exc!r}")
+                return
+            activity = [time.monotonic()]
+            up, down = await asyncio.gather(
+                self._pipe(client_reader, upstream_writer, activity),
+                self._pipe(upstream_reader, client_writer, activity),
+            )
+            self._log(f"CLOSE peer={peer!r} bytes={up}/{down}")
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, OSError):
+            self._log(f"CLOSE peer={peer!r} connection error")
+        except Exception as exc:
+            self._log(f"ERROR peer={peer!r} {type(exc).__name__}: {exc}")
+        finally:
+            self._active -= 1
+            for writer in (upstream_writer, client_writer):
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+
+
 def write_file_nofollow(path: Path, text: str, mode: int = 0o600) -> None:
     """Write ``text`` without following symlinks at ``path`` or its parent."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1387,16 +2392,23 @@ def write_file_nofollow(path: Path, text: str, mode: int = 0o600) -> None:
     try:
         fd = os.open(
             path.name,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK,
             mode,
             dir_fd=dir_fd,
         )
     finally:
         os.close(dir_fd)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        # fchmod keeps the permission fix on the opened inode (no path race).
-        os.fchmod(handle.fileno(), mode)
-        handle.write(text)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path}: not a regular file")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            # fchmod keeps the permission fix on the opened inode (no race).
+            os.fchmod(handle.fileno(), mode)
+            handle.write(text)
+    finally:
+        if fd != -1:
+            os.close(fd)
 
 
 def ensure_private_dir(path: Path) -> None:
@@ -1422,14 +2434,31 @@ def write_private_text(path: Path, text: str) -> None:
     write_file_nofollow(path, text, 0o600)
 
 
-def write_sandbox_service_config(path: Path, sandbox_port: int) -> str:
-    """Write the in-sandbox service config with a fresh, sandbox-only password.
+def write_sandbox_service_config(
+    path: Path,
+    sandbox_port: int,
+    *,
+    password: str | None = None,
+    remote_route: str | None = None,
+    remote_accepted: bool | None = None,
+    cors: Sequence[str] | None = None,
+) -> str:
+    """Write the in-sandbox service config with a sandbox-only password.
 
     The host server password is deliberately not reused: the sandboxed process
-    must never learn a credential that the host opencode server accepts.
+    must never learn a credential that the host opencode server accepts. A
+    persisted sandbox password is reused across runs to keep clients paired.
     """
-    password = secrets.token_hex(32)
-    data = {"password": password, "port": sandbox_port}
+    if password is None:
+        password = secrets.token_hex(32)
+    data: dict[str, object] = {"password": password, "port": sandbox_port}
+    if remote_route is not None:
+        data["remote"] = {"route": remote_route}
+        data["remoteAccepted"] = (
+            True if remote_accepted is None else bool(remote_accepted)
+        )
+    if cors:
+        data["cors"] = list(cors)
     write_private_text(path, json.dumps(data, indent=2) + "\n")
     return password
 
@@ -1517,9 +2546,14 @@ def log_tail(path: Path | None, count: int = 5) -> str:
     if path is None:
         return ""
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-count:]
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - LOG_TAIL_BYTES))
+            data = handle.read(LOG_TAIL_BYTES)
     except OSError:
         return ""
+    lines = data.decode("utf-8", "replace").splitlines()[-count:]
     return "\n" + "\n".join(lines) if lines else ""
 
 
@@ -1529,17 +2563,33 @@ def build_pasta_command(
     local_port: int,
     pidfile: Path,
     log_path: Path,
+    lan_publish: int | None = None,
+    lan_port: int | None = None,
 ) -> list[str]:
-    """pasta argv: splice the proxy's loopback port into the sandbox netns."""
-    return [
+    """pasta argv: splice the proxy port and optionally publish a LAN port.
+
+    ``-T`` forwards the sandbox's loopback to the host proxy port; ``-t``
+    (with ``--host-lo-to-ns-lo``) publishes the sandbox server on the host
+    loopback. Under ``--splice-only`` the publish target must stay loopback,
+    so the LAN relay forwards from the host LAN address to that publish port.
+    """
+    args = [
         pasta_bin,
         "--foreground",
         "--splice-only",
         "-4",
         "-T",
         f"{local_port}:127.0.0.1/{local_port}",
-        "-t",
-        "none",
+    ]
+    if lan_publish is not None and lan_port is not None:
+        args += [
+            "-t",
+            f"127.0.0.1/{lan_publish}:{lan_port}",
+            "--host-lo-to-ns-lo",
+        ]
+    else:
+        args += ["-t", "none"]
+    args += [
         "-u",
         "none",
         "-U",
@@ -1557,6 +2607,7 @@ def build_pasta_command(
         str(log_path),
         str(child_pid),
     ]
+    return args
 
 
 def build_slirp_command(
@@ -1593,8 +2644,11 @@ def wait_pasta_ready(
         if proc.poll() is not None:
             return False
         try:
-            if pidfile.read_text(encoding="utf-8").strip():
-                return True
+            with open(
+                pidfile, "r", encoding="utf-8", errors="replace"
+            ) as handle:
+                if handle.read(64).strip():
+                    return True
         except OSError:
             pass
         time.sleep(0.02)
@@ -1614,6 +2668,8 @@ def run_bwrap_proxy(
     go_host: Path,
     local_port: int,
     filter_tools: tuple[str, str] | None = None,
+    lan_publish: int | None = None,
+    lan_port: int | None = None,
 ) -> int:
     proc: subprocess.Popen[bytes] | None = None
     net_proc: subprocess.Popen[bytes] | None = None
@@ -1655,7 +2711,13 @@ def run_bwrap_proxy(
             if net_pidfile is None:
                 die("internal error: incomplete pasta configuration")
             net_proc = _start_pasta(
-                net_bin, child_pid, local_port, net_pidfile, net_log
+                net_bin,
+                child_pid,
+                local_port,
+                net_pidfile,
+                net_log,
+                lan_publish=lan_publish,
+                lan_port=lan_port,
             )
             # Re-check poll(): pasta may exit right after writing its pidfile.
             ready = wait_pasta_ready(net_proc, net_pidfile)
@@ -1702,8 +2764,18 @@ def _start_pasta(
     local_port: int,
     pidfile: Path,
     log_path: Path,
+    lan_publish: int | None = None,
+    lan_port: int | None = None,
 ) -> subprocess.Popen[bytes]:
-    pasta_cmd = build_pasta_command(pasta_bin, child_pid, local_port, pidfile, log_path)
+    pasta_cmd = build_pasta_command(
+        pasta_bin,
+        child_pid,
+        local_port,
+        pidfile,
+        log_path,
+        lan_publish=lan_publish,
+        lan_port=lan_port,
+    )
     return subprocess.Popen(
         pasta_cmd,
         stdin=subprocess.DEVNULL,
@@ -1878,8 +2950,17 @@ def copy_config_tree(
                 continue
 
 
-def prepare_writable_config_dir(src: Path, dest: Path, sandbox_port: int) -> None:
-    """Populate ``dest`` with a loose copy of ``src`` and a fresh service.json.
+def prepare_writable_config_dir(
+    src: Path,
+    dest: Path,
+    sandbox_port: int,
+    *,
+    password: str | None = None,
+    remote_route: str | None = None,
+    remote_accepted: bool | None = None,
+    cors: Sequence[str] | None = None,
+) -> None:
+    """Populate ``dest`` with a loose copy of ``src`` and a service.json.
 
     ``dest`` is created fresh and must be a real directory: the sandbox can
     write to the state dir, so a symlink planted there must not be followed
@@ -1897,16 +2978,38 @@ def prepare_writable_config_dir(src: Path, dest: Path, sandbox_port: int) -> Non
         os.fchmod(fd, 0o700)
     finally:
         os.close(fd)
-    # Never copy the host service credential; a fresh sandbox-only one is
-    # written below. Nested service.json files are copied as-is.
+    # Never copy the host service credential; a sandbox-only one is written
+    # below. Nested service.json files are copied as-is.
     copy_config_tree(src, dest, skip=frozenset({"service.json"}))
-    write_sandbox_service_config(dest / "service.json", sandbox_port)
+    write_sandbox_service_config(
+        dest / "service.json",
+        sandbox_port,
+        password=password,
+        remote_route=remote_route,
+        remote_accepted=remote_accepted,
+        cors=cors,
+    )
 
 
-def setup_remote_pair_config(src: Path, dest: Path, sandbox_port: int) -> list[str]:
+def setup_remote_pair_config(
+    src: Path,
+    dest: Path,
+    sandbox_port: int,
+    *,
+    password: str | None = None,
+    remote_route: str | None = None,
+    remote_accepted: bool | None = None,
+) -> list[str]:
     """Prepare the writable config copy and return the CONFIG_DIR bind args."""
     try:
-        prepare_writable_config_dir(src, dest, sandbox_port)
+        prepare_writable_config_dir(
+            src,
+            dest,
+            sandbox_port,
+            password=password,
+            remote_route=remote_route,
+            remote_accepted=remote_accepted,
+        )
     except OSError as exc:
         # Do not leak a partially populated copy on the die() path.
         shutil.rmtree(dest, ignore_errors=True)
@@ -1965,6 +3068,9 @@ def sweep_stale_dirs(
 
 def main() -> int:
     project_dir = Path.cwd().resolve()
+    # Capture before config files populate the environment: an explicit env
+    # port must be distinguished from a YAML `port` when claiming one.
+    env_port_raw = os.environ.get("OPENCODE_SANDBOX_PORT")
     apply_sandbox_config(project_dir)
     project_key = project_key_from_env(project_dir)
     sandbox_state_dir = SANDBOX_ROOT / project_key
@@ -1985,6 +3091,34 @@ def main() -> int:
     if remote_pair and net_mode == "proxy":
         extend_allow_hosts(allow_hosts)
     extra_env_names = extra_passthrough_names()
+
+    # Persistent identity and optional LAN surface (default-deny). `identity`
+    # selects a scope; it never enables a surface on its own.
+    identity_scope = selected_identity_scope()
+    lan_spec = parse_lan_spec(os.environ.get("OPENCODE_SANDBOX_LAN", "off"))
+    lan_enabled = lan_spec is not None
+    if lan_enabled and remote_pair:
+        die(
+            "OPENCODE_SANDBOX_REMOTE_PAIR and OPENCODE_SANDBOX_LAN are "
+            "mutually exclusive"
+        )
+    if lan_enabled and net_mode != "proxy":
+        die(
+            "LAN access requires OPENCODE_SANDBOX_NET=proxy and the pasta "
+            "backend"
+        )
+    identity_active = (remote_pair or lan_enabled) and identity_scope != "off"
+    if (remote_pair or lan_enabled) and identity_scope == "off":
+        print(
+            "warning: OPENCODE_SANDBOX_IDENTITY=off disables persistence; "
+            "clients cannot reconnect after this run",
+            file=sys.stderr,
+        )
+    lan_cors = (
+        parse_lan_cors(os.environ.get("OPENCODE_SANDBOX_LAN_CORS", ""))
+        if lan_enabled
+        else []
+    )
     if remote_pair:
         if net_mode == "proxy":
             reach = (
@@ -2001,9 +3135,15 @@ def main() -> int:
                 "but offline mode has no network, so `opencode pair --remote` "
                 "cannot reach the relay"
             )
+        persistence = (
+            "the sandbox password, tunnel identity, route and endpoint persist "
+            "across runs"
+            if identity_active
+            else "identity persistence is disabled for this run"
+        )
         print(
             "warning: OPENCODE_SANDBOX_REMOTE_PAIR is enabled; the sandbox gets "
-            f"a writable copy of the config directory and {reach}.",
+            f"a writable copy of the config directory and {reach}; {persistence}.",
             file=sys.stderr,
         )
 
@@ -2012,6 +3152,11 @@ def main() -> int:
     net_filter_tools: tuple[str, str] | None = None
     if net_mode == "proxy":
         net_backend, net_bin = select_net_backend()
+        if lan_enabled and net_backend != "pasta":
+            die(
+                "LAN access requires OPENCODE_SANDBOX_NET=proxy and the pasta "
+                "backend"
+            )
         if net_backend == "slirp4netns":
             # Resolve once so the warning matches what is actually applied.
             net_filter_tools = slirp_filter_tools()
@@ -2052,6 +3197,51 @@ def main() -> int:
     sweep_stale_files(sandbox_state_dir, ("service-config-*.json", ".net-sync-*"))
     sweep_stale_dirs(sandbox_state_dir, "config-*")
 
+    # Identity store: only for an explicitly enabled surface (remote_pair or
+    # lan) with a persistence scope other than `off`. Default runs create
+    # nothing and take no lock.
+    identity_dir: Path | None = None
+    identity_lock_fd = -1
+    identity_state: dict[str, object] = {}
+    identity_route: str | None = None
+    persisted_password: str | None = None
+    scope_label = "shared" if identity_scope == "shared" else "project"
+    if identity_active:
+        identity_dir = identity_dir_path(identity_scope, project_key)
+        try:
+            ensure_private_dir(SANDBOX_ROOT / IDENTITY_DIR_NAME)
+            ensure_private_dir(identity_dir)
+        except OSError as exc:
+            die(f"cannot prepare identity directory {identity_dir}: {exc}")
+        identity_lock_fd = acquire_identity_lock(
+            identity_dir / IDENTITY_LOCK_NAME, scope_label
+        )
+        if identity_reset_requested():
+            try:
+                reset_identity(identity_dir, recreate_tunnel=remote_pair)
+            except OSError as exc:
+                die(f"cannot reset the {scope_label} identity: {exc}")
+        # Drop atomic-write temp debris from a SIGKILL (never followed).
+        sweep_stale_files(
+            identity_dir, (f".{IDENTITY_STATE_NAME}.*.tmp",), max_age=0.0
+        )
+        try:
+            identity_state = load_identity_state(
+                identity_dir / IDENTITY_STATE_NAME
+            )
+        except OSError as exc:
+            die(f"cannot read identity state at {identity_dir}: {exc}")
+        if remote_pair:
+            try:
+                ensure_private_dir(identity_dir / OPENTUNNEL_DIR_NAME)
+            except OSError as exc:
+                die(f"cannot prepare the OpenTunnel identity dir: {exc}")
+
+    lan_address: str | None = None
+    if lan_enabled:
+        assert lan_spec is not None
+        lan_address = resolve_lan_address(lan_spec)
+
     opencode_bin = shutil.which("opencode")
     if not opencode_bin:
         die("opencode not found in PATH")
@@ -2060,24 +3250,163 @@ def main() -> int:
     if not bwrap_bin:
         die("bwrap not found in PATH (bubblewrap package)")
 
-    sandbox_port_env = os.environ.get("OPENCODE_SANDBOX_PORT")
-    if sandbox_port_env:
+    # Port policy: env > port inside `lan` > YAML `port` > auto-claim. The
+    # target of the first-claim write-back depends on the identity scope.
+    user_cfg: dict[str, str] = {}
+    project_cfg: dict[str, str] = {}
+    if identity_active:
+        user_cfg, project_cfg = load_sandbox_config_parts(project_dir)
+    if identity_active and identity_scope == "shared" and "port" in project_cfg:
+        print(
+            f"warning: ignoring port in {project_dir / CONFIG_FILE_NAME}: a "
+            "project file must not move the shared identity endpoint",
+            file=sys.stderr,
+        )
+        if not env_port_raw:
+            if "port" in user_cfg:
+                os.environ["OPENCODE_SANDBOX_PORT"] = user_cfg["port"]
+            else:
+                os.environ.pop("OPENCODE_SANDBOX_PORT", None)
+
+    effective_port_raw = os.environ.get("OPENCODE_SANDBOX_PORT")
+    configured_port: int | None = None
+    if effective_port_raw:
         try:
-            sandbox_port = int(sandbox_port_env)
+            configured_port = int(effective_port_raw)
         except ValueError:
-            die(f"invalid OPENCODE_SANDBOX_PORT: {sandbox_port_env}")
-        if not 1 <= sandbox_port <= 65535:
-            die(f"invalid OPENCODE_SANDBOX_PORT: {sandbox_port_env} (expected 1-65535)")
+            die(f"invalid OPENCODE_SANDBOX_PORT: {effective_port_raw}")
+        if not 1 <= configured_port <= 65535:
+            die(
+                f"invalid OPENCODE_SANDBOX_PORT: {effective_port_raw} "
+                "(expected 1-65535)"
+            )
+    lan_port = lan_spec.port if lan_spec is not None else None
+    if (
+        lan_port is not None
+        and configured_port is not None
+        and configured_port != lan_port
+    ):
+        if env_port_raw:
+            source = "OPENCODE_SANDBOX_PORT"
+        elif project_cfg.get("port") == effective_port_raw:
+            source = str(project_dir / CONFIG_FILE_NAME)
+        elif user_cfg.get("port") == effective_port_raw:
+            source = str(HOME / ".config/opencode-sandbox" / CONFIG_FILE_NAME)
+        else:
+            source = "the configured port"
+        die(
+            f"port {lan_port} in lan conflicts with "
+            f"{source}={configured_port}"
+        )
+    if lan_port is not None:
+        sandbox_port = lan_port
+    elif configured_port is not None:
+        sandbox_port = configured_port
     else:
         picked = pick_port()
         if picked is None:
             die("could not allocate a free sandbox port")
         sandbox_port = picked
 
+    if identity_active and lan_port is None and not effective_port_raw:
+        target = (
+            project_dir / CONFIG_FILE_NAME
+            if identity_scope == "project"
+            else HOME / ".config/opencode-sandbox" / CONFIG_FILE_NAME
+        )
+        try:
+            if identity_scope == "shared":
+                ensure_private_dir(target.parent)
+            sweep_stale_files(
+                target.parent, (f".{target.name}.*.tmp",), max_age=60.0
+            )
+            claim_config_port(
+                target,
+                sandbox_port,
+                0o644 if identity_scope == "project" else 0o600,
+            )
+        except OSError as exc:
+            if lan_enabled:
+                die(f"cannot record the persistent port in {target}: {exc}")
+            print(
+                f"warning: cannot record the persistent port in {target}: "
+                f"{exc}",
+                file=sys.stderr,
+            )
+
+    if (
+        net_mode == "host"
+        and identity_active
+        and not port_is_free("127.0.0.1", sandbox_port)
+    ):
+        replacement = pick_port(exclude=(sandbox_port,))
+        if replacement is None:
+            die(
+                f"port {sandbox_port} is in use and no replacement could be "
+                "allocated"
+            )
+        print(
+            f"warning: port {sandbox_port} is in use on the host; using "
+            f"{replacement} for this run (the desired port is unchanged)",
+            file=sys.stderr,
+        )
+        sandbox_port = replacement
+
+    # Load/refresh the persisted identity and derive the tunnel route from the
+    # OpenTunnel identity, which is authoritative over the cached route.
+    remote_accepted = True
+    if identity_active:
+        assert identity_dir is not None
+        state_password = identity_state.get("password")
+        if isinstance(state_password, str):
+            persisted_password = state_password
+        else:
+            persisted_password = secrets.token_hex(32)
+            identity_state["password"] = persisted_password
+        if remote_pair:
+            persisted_route: str | None = None
+            cached_remote = identity_state.get("remote")
+            if isinstance(cached_remote, dict):
+                cached_route = cached_remote.get("route")
+                if isinstance(cached_route, str):
+                    persisted_route = cached_route
+            identity_route = derive_remote_route(
+                identity_dir / OPENTUNNEL_DIR_NAME, persisted_route
+            )
+            if identity_route is None:
+                if "remote" in identity_state:
+                    print(
+                        "warning: the OpenTunnel identity is missing but a "
+                        "route was cached; clearing the stale route (re-pair)",
+                        file=sys.stderr,
+                    )
+                    identity_state.pop("remote", None)
+                    identity_state.pop("remoteAccepted", None)
+            else:
+                identity_state["remote"] = {"route": identity_route}
+        stored_accepted = identity_state.get("remoteAccepted")
+        if isinstance(stored_accepted, bool):
+            remote_accepted = stored_accepted
+        try:
+            write_identity_state(
+                identity_dir / IDENTITY_STATE_NAME, identity_state
+            )
+        except OSError as exc:
+            die(f"cannot write the persistent identity: {exc}")
+
     extra_binds: list[str] = []
     if not opencode_real.is_relative_to(Path("/usr")):
         opencode_dir = opencode_real.parent
         extra_binds += ["--ro-bind", str(opencode_dir), str(opencode_dir)]
+    # Persist the OpenTunnel identity (key/cert/route) across runs by binding
+    # its host directory over the ephemeral HOME. The sandbox must be able to
+    # write it; the launcher never reads it through a followed symlink.
+    if remote_pair and identity_active and identity_dir is not None:
+        extra_binds += [
+            "--bind",
+            str(identity_dir / OPENTUNNEL_DIR_NAME),
+            str(HOME / OPENTUNNEL_HOME_SUFFIX),
+        ]
 
     service_mountpoint = CONFIG_DIR / "service.json"
     created_mountpoint = False
@@ -2086,6 +3415,7 @@ def main() -> int:
     sandbox_config_dir: Path | None = (
         sandbox_state_dir / f"config-{os.getpid()}" if remote_pair else None
     )
+    per_run_service_path: Path | None = None
     if sandbox_config_dir is None:
         if not service_mountpoint.exists():
             # bwrap needs the mountpoint on the read-only CONFIG_DIR bind.
@@ -2101,9 +3431,17 @@ def main() -> int:
                 die(f"cannot create {service_mountpoint} as a mountpoint: {exc}")
 
         try:
-            write_sandbox_service_config(sandbox_service_config, sandbox_port)
+            write_sandbox_service_config(
+                sandbox_service_config,
+                sandbox_port,
+                password=persisted_password,
+                remote_route=identity_route if remote_pair else None,
+                remote_accepted=remote_accepted if remote_pair else None,
+                cors=lan_cors if lan_enabled else None,
+            )
         except OSError as exc:
             die(f"cannot write {sandbox_service_config}: {exc}")
+        per_run_service_path = sandbox_service_config
         extra_binds += [
             "--bind",
             str(sandbox_service_config),
@@ -2132,8 +3470,14 @@ def main() -> int:
     config_bind = ["--ro-bind", str(CONFIG_DIR), str(CONFIG_DIR)]
     if sandbox_config_dir is not None:
         config_bind = setup_remote_pair_config(
-            CONFIG_DIR, sandbox_config_dir, sandbox_port
+            CONFIG_DIR,
+            sandbox_config_dir,
+            sandbox_port,
+            password=persisted_password,
+            remote_route=identity_route,
+            remote_accepted=remote_accepted,
         )
+        per_run_service_path = sandbox_config_dir / "service.json"
 
     path_entries = SANDBOX_PATH_BASE.split(":")
     if (java_home / "bin").is_dir():
@@ -2144,6 +3488,9 @@ def main() -> int:
     sandbox_path = ":".join(path_entries)
 
     proxy: SandboxProxy | None = None
+    lan_relay: LanRelay | None = None
+    publish_port: int | None = None
+    run_dispatched = False
     seccomp_file: BinaryIO | None = None
     net_args: list[str] = []
     net_resolv_binds: list[str] = []
@@ -2198,6 +3545,25 @@ def main() -> int:
             if proxy is None:
                 die("could not allocate a distinct proxy port")
             proxy_port = proxy.port
+            if lan_enabled:
+                assert lan_address is not None
+                publish_port = pick_port(exclude=(sandbox_port, proxy_port))
+                if publish_port is None:
+                    die("could not allocate a LAN publish port")
+                lan_log_path = proxy_dir / f"{project_key}.lan.log"
+                rotate_proxy_log(lan_log_path)
+                lan_relay = LanRelay(
+                    lan_address, sandbox_port, publish_port, lan_log_path
+                )
+                try:
+                    lan_relay.start()
+                except RuntimeError as exc:
+                    die(
+                        f"port {sandbox_port} for LAN address {lan_address} "
+                        f"is in use; stop the other process or change/remove "
+                        f"port in the config ({exc})"
+                    )
+                print_lan_pairing(lan_address, sandbox_port, lan_cors)
             # slirp4netns reaches the host loopback at 10.0.2.2; pasta
             # forwards it 1:1 to the sandbox's own 127.0.0.1.
             proxy_host = (
@@ -2365,6 +3731,7 @@ def main() -> int:
             sr, sw = status_r, status_w
             status_r = status_w = -1
             # run_bwrap_proxy owns the handles and the net-sync file from here.
+            run_dispatched = True
             return run_bwrap_proxy(
                 bwrap_args,
                 pass_fds,
@@ -2377,9 +3744,65 @@ def main() -> int:
                 go_host=go_host,
                 local_port=proxy_port,
                 filter_tools=net_filter_tools,
+                lan_publish=publish_port if lan_enabled else None,
+                lan_port=sandbox_port if lan_enabled else None,
             )
+        run_dispatched = True
         return run_bwrap(bwrap_args, pass_fds)
     finally:
+        # Extract the sandbox-written route before the per-run copy is removed;
+        # the tunnel key/cert itself is already persisted in opentunnel/.
+        if (
+            identity_active
+            and remote_pair
+            and identity_dir is not None
+            and per_run_service_path is not None
+        ):
+            try:
+                extracted = extract_remote_identity(
+                    per_run_service_path, identity_route
+                )
+            except Exception:
+                # Never let extraction diagnostics mask the run's exit path.
+                extracted = None
+            if extracted is not None:
+                merged = dict(identity_state)
+                merged.update(extracted)
+                try:
+                    write_identity_state(
+                        identity_dir / IDENTITY_STATE_NAME, merged
+                    )
+                except OSError as exc:
+                    print(
+                        f"warning: cannot persist the remote identity: {exc}",
+                        file=sys.stderr,
+                    )
+        # Version-coupled sanity check (§16): a remote run that leaves no tunnel
+        # identity cannot pair or reconnect, and would otherwise fail silently.
+        # Never let this diagnostic mask the real exit path.
+        if (
+            run_dispatched
+            and identity_active
+            and remote_pair
+            and identity_dir is not None
+        ):
+            try:
+                tunnel_missing = (
+                    derive_remote_route(identity_dir / OPENTUNNEL_DIR_NAME, None)
+                    is None
+                )
+            except Exception:
+                tunnel_missing = False
+            if tunnel_missing:
+                print(
+                    "warning: this remote run left no OpenTunnel identity in "
+                    f"{identity_dir / OPENTUNNEL_DIR_NAME}; pairing may have "
+                    "failed (check the opencode version/path, or set "
+                    "OPENCODE_SANDBOX_IDENTITY_RESET=1 to re-pair)",
+                    file=sys.stderr,
+                )
+        if lan_relay is not None:
+            lan_relay.stop()
         if proxy is not None:
             proxy.stop()
         if seccomp_file is not None:
@@ -2406,6 +3829,11 @@ def main() -> int:
                 pass
         if sandbox_config_dir is not None:
             shutil.rmtree(sandbox_config_dir, ignore_errors=True)
+        if identity_lock_fd >= 0:
+            try:
+                os.close(identity_lock_fd)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

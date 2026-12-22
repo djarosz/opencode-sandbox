@@ -1,7 +1,8 @@
 # Persistent remote and LAN connections
 
-Status: **proposed design, not implemented**
-Audience: coding agents implementing the feature, and reviewers checking
+Status: **implemented** (unit/behavioural coverage in `tests/`; the real-network
+runtime gates in §18 remain environment-dependent)
+Audience: coding agents maintaining the feature, and reviewers checking
 security and behaviour.
 Scope: `opencode-sandbox` (the single-file launcher), its YAML config, tests,
 README and sample config.
@@ -638,7 +639,8 @@ On start, inspect the identity:
 - applies to the selected scope only;
 - acquires the lock first;
 - removes `service.json` and `opentunnel/`, keeps `.lock`;
-- recreates `opentunnel/` `0700`;
+- recreates `opentunnel/` `0700` for remote identities (a LAN-only scope has
+  none);
 - leaves the YAML `port` untouched;
 - forces re-pairing (new tunnel hostname/cert, new password).
 
