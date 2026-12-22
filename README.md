@@ -16,6 +16,90 @@ Run the [opencode](https://opencode.ai) CLI inside a [bubblewrap](https://github
 - **Defense in depth.** A hand-built seccomp BPF filter passed to `bwrap --seccomp` (toggle with `OPENCODE_SANDBOX_RUNTIME_SECCOMP=0`).
 - **Tidy isolation.** Read-only `~/.config/opencode`, cleared environment, `O_NOFOLLOW` + `0600`/`0700` files, PID-suffixed per-run state so concurrent launches don't clash, and stale-artifact sweeping for SIGKILL debris.
 
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph Host["Host (your user)"]
+        Launcher["opencode-sandbox launcher<br/>(single-file Python)"]
+        Config["env vars + YAML config<br/>(user, project)"]
+        subgraph Services["Host-side services"]
+            Proxy["SandboxProxy<br/>HTTPS CONNECT allowlist<br/>127.0.0.1:proxy_port"]
+            Pair["PairingHelper (opt-in)<br/>one-time link + QR"]
+            LAN["LanRelay (opt-in)<br/>LAN IP:port"]
+        end
+        State["~/.local/state/opencode-sandbox/<br/>password, identity, pair links (0600)"]
+        Bwrap["bubblewrap (bwrap)<br/>namespaces, mounts, seccomp"]
+    end
+
+    subgraph Sandbox["Sandboxed process"]
+        Opencode["opencode + arguments<br/>cleared env, cap-drop ALL,<br/>unshared namespaces, seccomp BPF"]
+    end
+
+    Helper["pasta (default, splice-only)<br/>or slirp4netns (+ optional nft filter)"]
+    Internet["Allowlisted hosts<br/>(exact or *.domain)"]
+
+    Config --> Launcher
+    Launcher --> Bwrap
+    Bwrap --> Opencode
+    Launcher --> Proxy
+    Launcher -.-> Pair
+    Launcher -.-> LAN
+    Launcher -.-> State
+    Opencode -->|"loopback only"| Helper
+    Helper -->|"only proxy port"| Proxy
+    Proxy --> Internet
+    Helper -.->|"slirp4netns only:<br/>NAT, weaker"| Internet
+    LAN -.->|"HTTP + Basic auth"| Opencode
+    Pair -.->|"loopback /api/pair"| Opencode
+```
+
+<details>
+<summary>ASCII fallback</summary>
+
+```text
+                       HOST (your user)                     SANDBOXED PROCESS
+ +------------------------------------------------+      +---------------------------+
+ |  env / YAML config ---> opencode-sandbox       |      |  opencode + arguments     |
+ |                         launcher               |      |  cleared env              |
+ |                            |                   |      |  cap-drop ALL             |
+ |                            | bwrap argv        |      |  seccomp BPF filter       |
+ |                            v                   |      |  unshared pid/net/ipc/uts |
+ |                         bwrap ---------------->|----->|                           |
+ |                                                |      +-------------+-------------+
+ |  +------------------+   loopback only          |                    |
+ |  | SandboxProxy     |<-------- pasta -----------|--------------------+
+ |  | CONNECT allowlist|   (splice-only; only      |
+ |  | 127.0.0.1:port   |----> proxy port)          |
+ |  +--------+---------+                          |
+ |           | allowed hosts only                 |
+ |           v                                    |
+ |   Internet (exact / *.domain allowlist)        |
+ |                                                |
+ |  PairingHelper --loopback /api/pair--> sandbox |
+ |  LanRelay --------HTTP + Basic auth--> sandbox |
+ |  ~/.local/state/opencode-sandbox/ (0600)       |
+ +------------------------------------------------+
+
+  opt-in only: pairing.remote / pairing.lan; "slirp4netns" backend can also
+  NAT directly to the internet unless the nftables egress filter is installed.
+```
+
+</details>
+
+Key points:
+
+- **Host side:** the launcher reads env vars and YAML config, starts the
+  `SandboxProxy` (and optional pairing/LAN services), generates a per-run
+  `service.json` with a sandbox-only password, and builds the `bwrap` argv.
+- **Sandbox side:** `bwrap` drops all capabilities, clears the environment,
+  binds only the needed paths (project and data writable; `~/.config/opencode`
+  read-only by default), and applies the seccomp BPF filter.
+- **Network:** `proxy` mode unshares the network namespace and starts `pasta`
+  (or opt-in `slirp4netns`) to expose only the host proxy port on loopback;
+  `offline` unshares with no helper; `host` shares the host network.
+  Persistent identity and pairing state live outside the sandbox binds.
+
 ## Requirements
 
 - Linux with `bubblewrap` (`bwrap`).
