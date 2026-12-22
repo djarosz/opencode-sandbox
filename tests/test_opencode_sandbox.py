@@ -1965,6 +1965,69 @@ class SandboxConfigTest(unittest.TestCase):
                             sandbox.read_sandbox_config_file(path)
                     self.assertIn(needle, stderr.getvalue())
 
+    def test_same_indent_block_list_items(self) -> None:
+        # `- item` at the key's own indent is valid YAML for a block sequence.
+        self.assertEqual(
+            sandbox.parse_sandbox_yaml(
+                "network:\n  allow_hosts:\n  - a.example\n  - b.example\n"
+            ),
+            {"network": {"allow_hosts": ["a.example", "b.example"]}},
+        )
+
+    def test_empty_group_section_is_a_noop(self) -> None:
+        # A childless group header is an empty mapping (real YAML: null), not an
+        # empty list that would brick the launch with a confusing message.
+        self.assertEqual(sandbox.parse_sandbox_yaml("network:\n"), {"network": {}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "opencode-sandbox.yaml"
+            self.write_file(path, "network:\nproject:\n  key: proj\n")
+            self.assertEqual(
+                sandbox.read_sandbox_config_file(path), {"project.key": "proj"}
+            )
+
+    def test_mis_indented_group_leaf_is_fatal(self) -> None:
+        # A leaf that does not sit at the group's pinned indent must fail closed
+        # rather than be silently applied as a sibling setting.
+        for text in (
+            "network:\n  mode: proxy\n    allow_hosts:\n      - evil.example\n",
+            "network:\n  mode: proxy\n x: y\n",
+            "network:\n  mode:\n    deeper: x\n",
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(sandbox.YamlSubsetError):
+                    sandbox.parse_sandbox_yaml(text)
+
+    def test_list_item_with_mapping_is_fatal(self) -> None:
+        # "- key: value" is a nested mapping in real YAML; the subset supports
+        # scalar list items only, so it must fail instead of storing the literal.
+        with self.assertRaises(sandbox.YamlSubsetError):
+            sandbox.parse_sandbox_yaml("network:\n  allow_hosts:\n    - key: value\n")
+        self.assertEqual(
+            sandbox.parse_sandbox_yaml("network:\n  allow_hosts:\n    - 'a: b'\n"),
+            {"network": {"allow_hosts": ["a: b"]}},
+        )
+
+    def test_every_group_leaf_has_an_env_var(self) -> None:
+        leaves = {
+            f"{group}.{leaf}"
+            for group, members in sandbox.CONFIG_GROUPS.items()
+            for leaf in members
+        }
+        self.assertEqual(leaves, set(sandbox.CONFIG_KEY_ENV))
+
+    def test_legacy_env_names_are_rejected(self) -> None:
+        for legacy, replacement in sandbox.LEGACY_ENV_RENAMES:
+            with self.subTest(legacy=legacy):
+                with mock.patch.dict(sandbox.os.environ, {legacy: "1"}, clear=True):
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.reject_legacy_env()
+                    self.assertIn(legacy, stderr.getvalue())
+                    self.assertIn(replacement, stderr.getvalue())
+        with mock.patch.dict(sandbox.os.environ, {}, clear=True):
+            sandbox.reject_legacy_env()  # no legacy name set: no-op
+
 
 class _BlockingReader:
     async def read(self, _size: int) -> bytes:
@@ -2972,6 +3035,23 @@ class CliBehaviourTest(unittest.TestCase):
     def test_invalid_tty_mode(self) -> None:
         result = self.run_script(env={"OPENCODE_SANDBOX_RUNTIME_TTY": "bogus"})
         self.assert_dies(result, "invalid OPENCODE_SANDBOX_RUNTIME_TTY: 'bogus'")
+
+    def test_legacy_env_names_fail_closed(self) -> None:
+        # A stale pre-grouping name is inert; starting would silently weaken the
+        # intended policy, so the launcher must die naming the replacement.
+        result = self.run_script(env={"OPENCODE_SANDBOX_NET": "offline"})
+        self.assert_dies(
+            result,
+            "OPENCODE_SANDBOX_NET was renamed to OPENCODE_SANDBOX_NETWORK_MODE",
+        )
+
+    def test_legacy_allow_hosts_env_fails_closed(self) -> None:
+        result = self.run_script(env={"OPENCODE_SANDBOX_ALLOW_HOSTS": "evil.example"})
+        self.assert_dies(
+            result,
+            "OPENCODE_SANDBOX_ALLOW_HOSTS was renamed to "
+            "OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS",
+        )
 
     def test_shared_tty_without_seccomp_fails_closed(self) -> None:
         result = self.run_offline_with_stub(

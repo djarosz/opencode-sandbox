@@ -130,11 +130,15 @@ Configuration files:
     project: key (state-dir key), identity (project|shared|off);
     runtime: seccomp (bool), tty (isolated|shared), extra_env (string or list).
   Each leaf maps to the matching OPENCODE_SANDBOX_<GROUP>_<LEAF> env var
-  (e.g. network.mode <-> OPENCODE_SANDBOX_NETWORK_MODE). Real environment
-  variables always take precedence over file values. Unknown groups/keys,
-  wrong types and malformed YAML are fatal. The file is parsed by a small
-  built-in YAML-subset reader (comments, scalars, block/flow lists and one
-  level of nested mapping; no deeper nesting, anchors or tabs).
+  (e.g. network.mode <-> OPENCODE_SANDBOX_NETWORK_MODE); the pre-grouping
+  OPENCODE_SANDBOX_<LEAF> names are rejected (naming the replacement) rather
+  than staying silently inert. Real environment variables always take
+  precedence over file values. Unknown groups/keys, wrong types and malformed
+  YAML are fatal; a childless group header is an empty no-op group. Leaves
+  must sit at their group's pinned indent (a mis-indented line fails closed).
+  The file is parsed by a small built-in YAML-subset reader (comments, scalars,
+  block/flow lists and one level of nested mapping; no deeper nesting, anchors
+  or tabs).
 
 The sandboxed process starts from a cleared environment: only HOME, PATH,
 SDKMAN_DIR, JAVA_HOME, the proxy variables and a small locale/terminal
@@ -188,6 +192,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import fcntl
 import fnmatch
 import hashlib
@@ -205,7 +210,7 @@ import signal
 import socket
 import stat
 import struct
-import subprocess
+import subprocess  # nosec B404  # argv-only use, never shell=True
 import sys
 import tempfile
 import threading
@@ -242,9 +247,7 @@ PROXY_PORT = 443
 # truthy the sandbox gets a writable copy of CONFIG_DIR and these extra hosts
 # are added to the proxy allowlist (the OpenTunnel relay/control plane).
 REMOTE_PAIR_TRUTHY = frozenset({"1", "true", "yes", "on"})
-REMOTE_PAIR_ALLOW_HOSTS = (
-    "opentunnel.xyz *.opentunnel.xyz *.anomalyco.workers.dev"
-)
+REMOTE_PAIR_ALLOW_HOSTS = "opentunnel.xyz *.opentunnel.xyz *.anomalyco.workers.dev"
 
 # Persistent identity settings (identity/persistent-connections.md). Both
 # surfaces default to off: without pairing.remote or pairing.lan the launcher creates no
@@ -305,6 +308,9 @@ SLIRP_MTU = 65520
 SLIRP_NFT_TABLE = "opencode_sandbox"
 # Seconds to wait for the network helper to report readiness.
 NET_READY_TIMEOUT = 5.0
+# Target of the sandbox's private tmpfs mount. A named constant because bandit's
+# B108 heuristic flags the bare "/tmp" literal; bwrap owns this, not the host /tmp.
+SANDBOX_TMPFS_TARGET = "/tmp"  # nosec B108
 
 MAX_HEADER = 32768
 HANDSHAKE_TIMEOUT = 10.0
@@ -433,6 +439,26 @@ CONFIG_KEY_ENV: dict[str, str] = {
     "runtime.tty": "OPENCODE_SANDBOX_RUNTIME_TTY",
     "runtime.extra_env": "OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV",
 }
+# Pre-grouping env var names (OPENCODE_SANDBOX_<LEAF>) mapped to their grouped
+# replacement. They are inert after the rename, which can silently weaken the
+# intended policy, so main() refuses to start and names the replacement. Stored
+# as pairs (not a dict literal) so bandit does not read "PASS_ENV" as a secret.
+LEGACY_ENV_RENAMES: tuple[tuple[str, str], ...] = (
+    ("OPENCODE_SANDBOX_NET", "OPENCODE_SANDBOX_NETWORK_MODE"),
+    ("OPENCODE_SANDBOX_NET_BACKEND", "OPENCODE_SANDBOX_NETWORK_BACKEND"),
+    ("OPENCODE_SANDBOX_ALLOW_HOSTS", "OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS"),
+    ("OPENCODE_SANDBOX_PORT", "OPENCODE_SANDBOX_NETWORK_PORT"),
+    ("OPENCODE_SANDBOX_TUNNEL_IDLE", "OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE"),
+    ("OPENCODE_SANDBOX_REMOTE_PAIR", "OPENCODE_SANDBOX_PAIRING_REMOTE"),
+    ("OPENCODE_SANDBOX_LAN", "OPENCODE_SANDBOX_PAIRING_LAN"),
+    ("OPENCODE_SANDBOX_LAN_CORS", "OPENCODE_SANDBOX_PAIRING_LAN_CORS"),
+    ("OPENCODE_SANDBOX_KEY", "OPENCODE_SANDBOX_PROJECT_KEY"),
+    ("OPENCODE_SANDBOX_IDENTITY", "OPENCODE_SANDBOX_PROJECT_IDENTITY"),
+    ("OPENCODE_SANDBOX_IDENTITY_RESET", "OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET"),
+    ("OPENCODE_SANDBOX_SECCOMP", "OPENCODE_SANDBOX_RUNTIME_SECCOMP"),
+    ("OPENCODE_SANDBOX_TTY", "OPENCODE_SANDBOX_RUNTIME_TTY"),
+    ("OPENCODE_SANDBOX_PASS_ENV", "OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV"),
+)
 _YAML_INT_RE = re.compile(r"[+-]?[0-9]+")
 _YAML_FLOAT_RE = re.compile(
     r"[+-]?(?:(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
@@ -716,7 +742,8 @@ def open_seccomp_filter() -> BinaryIO | None:
             file=sys.stderr,
         )
         return None
-    handle = tempfile.TemporaryFile()
+    # Not a context manager: the fd is returned and must outlive this call.
+    handle = tempfile.TemporaryFile()  # noqa: SIM115
     handle.write(data)
     handle.flush()
     os.lseek(handle.fileno(), 0, os.SEEK_SET)
@@ -919,12 +946,13 @@ def parse_sandbox_yaml(text: str, source: str = "<config>") -> dict[str, object]
     """
     data: dict[str, object] = {}
     # Top-level key whose value was not inline (empty rest): it may become a
-    # block list, a nested mapping, or remain an empty list when nothing follows.
+    # block list, a nested mapping, or an empty mapping when nothing follows.
     open_key: str | None = None
     open_is_group: bool | None = None  # None undecided, True mapping, False list
     open_indent = 0
     open_list: list[object] | None = None
     group_map: dict[str, object] | None = None
+    group_indent: int | None = None  # indent pinned by the open group's first leaf
     leaf_key: str | None = None  # group leaf whose block list is being read
     leaf_indent = 0
 
@@ -953,11 +981,18 @@ def parse_sandbox_yaml(text: str, source: str = "<config>") -> dict[str, object]
             item_raw = stripped[1:].strip()
             if not item_raw:
                 fail(lineno, "empty list item")
+            if ": " in item_raw and not item_raw.startswith(('"', "'")):
+                # A "- key: value" item is a nested mapping in real YAML; the
+                # subset parses list items as scalars only, so fail closed
+                # instead of silently storing the literal "key: value".
+                fail(lineno, "list items must be scalars, not mappings")
             item = _parse_yaml_scalar(item_raw, source, lineno)
             if leaf_key is not None and indent >= leaf_indent:
-                assert group_map is not None
+                if group_map is None:
+                    fail(lineno, "internal: group not open")
                 leaf_list = group_map[leaf_key]
-                assert isinstance(leaf_list, list)
+                if not isinstance(leaf_list, list):
+                    fail(lineno, "internal: leaf is not a list")
                 leaf_list.append(item)
                 continue
             if (
@@ -969,7 +1004,8 @@ def parse_sandbox_yaml(text: str, source: str = "<config>") -> dict[str, object]
                     open_is_group = False
                     open_list = []
                     data[open_key] = open_list
-                assert open_list is not None
+                if open_list is None:
+                    fail(lineno, "internal: list not open")
                 open_list.append(item)
                 continue
             fail(lineno, "list item without a mapping key")
@@ -977,11 +1013,14 @@ def parse_sandbox_yaml(text: str, source: str = "<config>") -> dict[str, object]
         key, rest = parse_key(stripped, lineno)
         if indent == 0:
             if open_key is not None and open_is_group is None:
-                data[open_key] = []
+                # A childless group header is an empty (no-op) group, not an
+                # empty list: real YAML treats "network:" as null here.
+                data[open_key] = {}
             open_key = None
             open_is_group = None
             open_list = None
             group_map = None
+            group_indent = None
             leaf_key = None
             if key in data:
                 fail(lineno, f"duplicate key {key!r}")
@@ -1001,8 +1040,15 @@ def parse_sandbox_yaml(text: str, source: str = "<config>") -> dict[str, object]
         if open_is_group is None:
             open_is_group = True
             group_map = {}
+            group_indent = indent
             data[open_key] = group_map
-        assert group_map is not None
+        if group_map is None:
+            fail(lineno, "internal: group not open")
+        if indent != group_indent:
+            # Every leaf of a group sits at the indent pinned by its first
+            # leaf; a mis-indented line is a typo that would otherwise be
+            # silently applied as a sibling leaf (fail closed).
+            fail(lineno, "mis-indented group leaf")
         leaf_key = None
         if key in group_map:
             fail(lineno, f"duplicate key {key!r}")
@@ -1014,7 +1060,7 @@ def parse_sandbox_yaml(text: str, source: str = "<config>") -> dict[str, object]
             leaf_key = key
             leaf_indent = indent
     if open_key is not None and open_is_group is None:
-        data[open_key] = []
+        data[open_key] = {}
     return data
 
 
@@ -1114,6 +1160,21 @@ def apply_sandbox_config(project_dir: Path, home: Path | None = None) -> None:
             os.environ[env_name] = value
 
 
+def reject_legacy_env() -> None:
+    """Fail closed when a pre-grouping ``OPENCODE_SANDBOX_*`` name is set.
+
+    The rename (e.g. ``OPENCODE_SANDBOX_NET`` -> ``OPENCODE_SANDBOX_NETWORK_MODE``)
+    leaves stale variables silently inert, which can weaken the intended
+    network policy; refuse to start and name the replacement.
+    """
+    for legacy, replacement in LEGACY_ENV_RENAMES:
+        if legacy in os.environ:
+            die(
+                f"{legacy} was renamed to {replacement}; "
+                f"unset {legacy} and set {replacement} instead"
+            )
+
+
 def project_key_from_env(project_dir: Path) -> str:
     """Per-project sandbox key used as a single path component."""
     raw = os.environ.get("OPENCODE_SANDBOX_PROJECT_KEY")
@@ -1139,12 +1200,8 @@ def load_sandbox_config_parts(
     base = HOME if home is None else home
     user_path = base / ".config/opencode-sandbox" / CONFIG_FILE_NAME
     project_path = project_dir / CONFIG_FILE_NAME
-    user = (
-        read_sandbox_config_file(user_path) if user_path.is_file() else {}
-    )
-    project = (
-        read_sandbox_config_file(project_path) if project_path.is_file() else {}
-    )
+    user = read_sandbox_config_file(user_path) if user_path.is_file() else {}
+    project = read_sandbox_config_file(project_path) if project_path.is_file() else {}
     return user, project
 
 
@@ -1205,7 +1262,9 @@ def parse_lan_spec(value: str) -> LanSpec | None:
     address, separator, port_text = raw.rpartition(":")
     if separator:
         if ":" in address:
-            die(f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected {expected})")
+            die(
+                f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected {expected})"
+            )
         port = _parse_port(port_text, "OPENCODE_SANDBOX_PAIRING_LAN")
     else:
         address, port = raw, None
@@ -1214,7 +1273,9 @@ def parse_lan_spec(value: str) -> LanSpec | None:
     except ValueError:
         die(f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected {expected})")
     if not isinstance(parsed, ipaddress.IPv4Address):
-        die(f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected an IPv4 address)")
+        die(
+            f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected an IPv4 address)"
+        )
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.bind((address, 0))
@@ -1307,7 +1368,7 @@ def resolve_lan_address(spec: LanSpec) -> str:
 
 def lan_pairing_addresses(address: str) -> list[str]:
     """Addresses to advertise for a LAN bind (all private IPv4s for 0.0.0.0)."""
-    if address != "0.0.0.0":
+    if address != "0.0.0.0":  # nosec B104  # sentinel compare, not a bind
         return [address]
     addresses = [
         ip
@@ -1394,9 +1455,7 @@ def valid_hostname(value: str) -> bool:
     """True for a DNS hostname (lowercase labels, length <= 253)."""
     if not value or len(value) > 253 or value.endswith("."):
         return False
-    return all(
-        HOSTNAME_LABEL_PATTERN.fullmatch(label) for label in value.split(".")
-    )
+    return all(HOSTNAME_LABEL_PATTERN.fullmatch(label) for label in value.split("."))
 
 
 def valid_route_label(value: str) -> bool:
@@ -1465,9 +1524,7 @@ def read_nofollow_text(path: Path) -> str:
     the project YAML); the sandbox-controlled OpenTunnel tree uses
     ``_read_nofollow_at`` with a directory fd instead.
     """
-    parent_fd = os.open(
-        path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    )
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         return _read_nofollow_at(parent_fd, path.name)
     finally:
@@ -1521,8 +1578,7 @@ def load_identity_state(path: Path) -> dict[str, object]:
         # Accept legacy full-hostname routes so a pre-label state file can be
         # migrated host-side instead of failing the run.
         if not isinstance(route, str) or not (
-            valid_route_label(route)
-            or ("." in route and valid_hostname(route))
+            valid_route_label(route) or ("." in route and valid_hostname(route))
         ):
             _identity_error(path, "remote route is not a valid route label")
     accepted = data.get("remoteAccepted")
@@ -1535,9 +1591,7 @@ def write_identity_state(path: Path, data: dict[str, object]) -> None:
     """Atomically replace the persisted identity (0600, temp file + rename)."""
     text = json.dumps(data, indent=2, sort_keys=True) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    dir_fd = os.open(
-        path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    )
+    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         temporary = f".{path.name}.{secrets.token_hex(8)}.tmp"
         fd = os.open(
@@ -1638,9 +1692,7 @@ def derive_tunnel_hostname(opentunnel_dir: Path) -> str | None:
     ``O_NOFOLLOW``/``O_DIRECTORY`` and its shape is validated.
     """
     try:
-        root_fd = os.open(
-            opentunnel_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        )
+        root_fd = os.open(opentunnel_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return None
     profiles: list[tuple[str, str]] = []
@@ -1734,14 +1786,28 @@ def _config_has_port(parsed: dict[str, object]) -> bool:
 
 
 def _append_config_port(text: str, port: int) -> str:
-    """Add ``network.port`` to a config file, preserving existing content."""
+    """Add ``network.port`` to a config file, preserving existing content.
+
+    Raises ``OSError`` if an existing top-level ``network:`` line is not an
+    empty group (a valued or list-valued line cannot take a child leaf).
+    """
     lines = text.splitlines(keepends=True)
     for index, raw in enumerate(lines):
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if raw[:1].isspace() or not re.match(r"network\s*:", raw):
+        if raw[:1].isspace():
             continue
+        anchor = re.match(r"network\s*:(?P<rest>.*)$", _strip_yaml_comment(raw))
+        if anchor is None:
+            continue
+        if anchor.group("rest").strip():
+            # Inserting a leaf under a valued "network:" line (scalar or list)
+            # would corrupt the file; abort instead of writing.
+            raise OSError(
+                f"cannot record network.port: the 'network:' line is not an "
+                f"empty group ({stripped!r})"
+            )
         child_indent = "  "
         for follower in lines[index + 1 :]:
             if not follower.strip() or follower.lstrip().startswith("#"):
@@ -1766,9 +1832,7 @@ def claim_config_port(path: Path, port: int, create_mode: int) -> bool:
     can fail (LAN) or warn.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    parent_fd = os.open(
-        path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    )
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Serialize claims in the same directory: two first runs with different
         # keys must not both append to the shared project YAML.
@@ -1841,9 +1905,7 @@ def claim_config_port(path: Path, port: int, create_mode: int) -> bool:
                 handle.write(updated)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(
-                temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd
-            )
+            os.replace(temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             try:
                 os.fsync(parent_fd)
             except OSError:
@@ -1871,7 +1933,9 @@ def port_is_free(host: str, port: int) -> bool:
 def extra_passthrough_names() -> list[str]:
     """Additional variable names from OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV."""
     names: list[str] = []
-    for name in split_patterns(os.environ.get("OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV", "")):
+    for name in split_patterns(
+        os.environ.get("OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV", "")
+    ):
         if not PASS_ENV_PATTERN.fullmatch(name):
             die(f"invalid OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV entry: {name!r}")
         if name.upper() in RESERVED_ENV:
@@ -1976,7 +2040,8 @@ def install_slirp_egress_filter(
         return
     nsenter, nft = tools
     try:
-        result = subprocess.run(
+        # argv form, no shell; nsenter/nft resolved from PATH.
+        result = subprocess.run(  # nosec B603
             [
                 nsenter,
                 "-t",
@@ -1988,6 +2053,7 @@ def install_slirp_egress_filter(
                 "-f",
                 "-",
             ],
+            check=False,
             input=build_slirp_egress_rules(proxy_port),
             text=True,
             capture_output=True,
@@ -2071,6 +2137,19 @@ def drain_timeout(idle_timeout: float) -> float:
     return WRITE_STALL_TIMEOUT
 
 
+# Python 3.10 keeps ``asyncio.TimeoutError`` distinct from the builtin
+# ``TimeoutError`` (they were unified in 3.11); catch both to hold the 3.10
+# floor while keeping the same behavior on newer interpreters.
+TIMEOUT_ERRORS: tuple[type[Exception], ...] = (TimeoutError, asyncio.TimeoutError)
+CONNECT_ERRORS: tuple[type[Exception], ...] = (OSError, *TIMEOUT_ERRORS)
+HANDSHAKE_ERRORS: tuple[type[Exception], ...] = (
+    asyncio.IncompleteReadError,
+    asyncio.LimitOverrunError,
+    OSError,
+    *TIMEOUT_ERRORS,
+)
+
+
 class SandboxProxy:
     """Allowlisted HTTPS CONNECT proxy listening on host loopback TCP.
 
@@ -2130,7 +2209,7 @@ class SandboxProxy:
     def _run(self) -> None:
         try:
             asyncio.run(self._serve())
-        except BaseException as exc:  # surface startup failures to start()
+        except BaseException as exc:  # noqa: BLE001  # surface startup failures to start()
             self._error = exc
             self._ready.set()
         finally:
@@ -2187,11 +2266,10 @@ class SandboxProxy:
 
     @staticmethod
     async def _send_status(writer: asyncio.StreamWriter, status: str) -> None:
-        try:
+        # Best-effort status reply; a closed/errno peer must not raise.
+        with contextlib.suppress(Exception):
             writer.write(f"HTTP/1.1 {status}\r\nConnection: close\r\n\r\n".encode())
             await writer.drain()
-        except Exception:
-            pass
 
     async def _pipe(
         self,
@@ -2204,17 +2282,13 @@ class SandboxProxy:
             while True:
                 try:
                     if self.idle_timeout:
-                        remaining = (
-                            activity[0] + self.idle_timeout - time.monotonic()
-                        )
+                        remaining = activity[0] + self.idle_timeout - time.monotonic()
                         if remaining <= 0:
                             break
-                        data = await asyncio.wait_for(
-                            reader.read(65536), remaining
-                        )
+                        data = await asyncio.wait_for(reader.read(65536), remaining)
                     else:
                         data = await reader.read(65536)
-                except (TimeoutError, asyncio.TimeoutError):
+                except TIMEOUT_ERRORS:
                     break
                 if not data:
                     break
@@ -2224,15 +2298,13 @@ class SandboxProxy:
                     await asyncio.wait_for(
                         writer.drain(), drain_timeout(self.idle_timeout)
                     )
-                except (TimeoutError, asyncio.TimeoutError):
+                except TIMEOUT_ERRORS:
                     break
         except (ConnectionError, OSError, asyncio.IncompleteReadError):
             pass
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 writer.close()
-            except Exception:
-                pass
 
     async def _handle(
         self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
@@ -2241,23 +2313,15 @@ class SandboxProxy:
         if not self._reserve_tunnel():
             self._log(f"DENY too many tunnels (limit {MAX_TUNNELS})")
             await self._send_status(client_writer, "503 Service Unavailable")
-            try:
+            with contextlib.suppress(Exception):
                 client_writer.close()
-            except Exception:
-                pass
             return
         try:
             try:
                 head = await asyncio.wait_for(
                     client_reader.readuntil(b"\r\n\r\n"), HANDSHAKE_TIMEOUT
                 )
-            except (
-                asyncio.IncompleteReadError,
-                asyncio.LimitOverrunError,
-                TimeoutError,
-                asyncio.TimeoutError,
-                OSError,
-            ):
+            except HANDSHAKE_ERRORS:
                 return
 
             request_line = head.split(b"\r\n", 1)[0].decode("latin-1", "replace")
@@ -2305,7 +2369,11 @@ class SandboxProxy:
             for family, _type, _proto, _canon, sockaddr in infos:
                 if family not in (socket.AF_INET, socket.AF_INET6):
                     continue
+                # getaddrinfo types sockaddr[0] as ``str | int``; the address
+                # is always the textual IP, so narrow it for is_public_ip.
                 ip = sockaddr[0]
+                if not isinstance(ip, str):
+                    continue
                 if not is_public_ip(ip):
                     # One synthetic/bogus (e.g. DNS64) record must not deny the
                     # whole name; drop it and keep the usable answers.
@@ -2329,7 +2397,7 @@ class SandboxProxy:
                         asyncio.open_connection(ip, PROXY_PORT), CONNECT_TIMEOUT
                     )
                     break
-                except (OSError, TimeoutError, asyncio.TimeoutError) as exc:
+                except CONNECT_ERRORS as exc:
                     last_error = exc
 
             if server_reader is None or server_writer is None:
@@ -2349,16 +2417,14 @@ class SandboxProxy:
             raise
         except (ConnectionError, OSError):
             pass
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # log the tunnel error, then drop
             self._log(f"ERROR {type(exc).__name__}: {exc}")
         finally:
             self._release_tunnel()
             for writer in (server_writer, client_writer):
                 if writer is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         writer.close()
-                    except Exception:
-                        pass
 
 
 class LanRelay:
@@ -2382,9 +2448,7 @@ class LanRelay:
         self.port = port
         self.upstream_port = upstream_port
         self.log_path = log_path
-        self._thread = threading.Thread(
-            target=self._run, name="lan-relay", daemon=True
-        )
+        self._thread = threading.Thread(target=self._run, name="lan-relay", daemon=True)
         self._ready = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
@@ -2414,7 +2478,7 @@ class LanRelay:
     def _run(self) -> None:
         try:
             asyncio.run(self._serve())
-        except BaseException as exc:  # surface startup failures to start()
+        except BaseException as exc:  # noqa: BLE001  # surface startup failures to start()
             self._error = exc
             self._ready.set()
         finally:
@@ -2470,9 +2534,7 @@ class LanRelay:
         deadline = time.monotonic() + LAN_UPSTREAM_RETRY
         while True:
             try:
-                return await asyncio.open_connection(
-                    "127.0.0.1", self.upstream_port
-                )
+                return await asyncio.open_connection("127.0.0.1", self.upstream_port)
             except OSError:
                 if time.monotonic() >= deadline:
                     raise
@@ -2489,17 +2551,13 @@ class LanRelay:
             while True:
                 try:
                     if self.idle_timeout:
-                        remaining = (
-                            activity[0] + self.idle_timeout - time.monotonic()
-                        )
+                        remaining = activity[0] + self.idle_timeout - time.monotonic()
                         if remaining <= 0:
                             break
-                        data = await asyncio.wait_for(
-                            reader.read(65536), remaining
-                        )
+                        data = await asyncio.wait_for(reader.read(65536), remaining)
                     else:
                         data = await reader.read(65536)
-                except (TimeoutError, asyncio.TimeoutError):
+                except TIMEOUT_ERRORS:
                     break
                 if not data:
                     break
@@ -2510,15 +2568,13 @@ class LanRelay:
                     await asyncio.wait_for(
                         writer.drain(), drain_timeout(self.idle_timeout)
                     )
-                except (TimeoutError, asyncio.TimeoutError):
+                except TIMEOUT_ERRORS:
                     break
         except (ConnectionError, OSError, asyncio.IncompleteReadError):
             pass
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 writer.close()
-            except Exception:
-                pass
         return total
 
     async def _handle(
@@ -2527,10 +2583,8 @@ class LanRelay:
         peer = client_writer.get_extra_info("peername")
         if self._active >= LAN_MAX_CONNECTIONS:
             self._log(f"DENY peer={peer!r} too many connections")
-            try:
+            with contextlib.suppress(Exception):
                 client_writer.close()
-            except Exception:
-                pass
             return
         self._active += 1
         upstream_writer: asyncio.StreamWriter | None = None
@@ -2551,30 +2605,101 @@ class LanRelay:
             raise
         except (ConnectionError, OSError):
             self._log(f"CLOSE peer={peer!r} connection error")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001  # log the peer error, then drop
             self._log(f"ERROR peer={peer!r} {type(exc).__name__}: {exc}")
         finally:
             self._active -= 1
             for writer in (upstream_writer, client_writer):
                 if writer is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         writer.close()
-                    except Exception:
-                        pass
-
 
 
 # --- Minimal QR Code encoder (Model 2, byte mode, ECC level M, stdlib only) ---
 # Tables for versions 1-40 at error-correction level M.
 QR_ECC_CODEWORDS_PER_BLOCK = (
-    10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26,
-    26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
-    28, 28, 28, 28,
+    10,
+    16,
+    26,
+    18,
+    24,
+    16,
+    18,
+    22,
+    22,
+    26,
+    30,
+    22,
+    22,
+    24,
+    24,
+    28,
+    28,
+    26,
+    26,
+    26,
+    26,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
+    28,
 )
 QR_NUM_ERROR_CORRECTION_BLOCKS = (
-    1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16,
-    17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45,
-    47, 49,
+    1,
+    1,
+    1,
+    2,
+    2,
+    4,
+    4,
+    4,
+    5,
+    5,
+    5,
+    8,
+    9,
+    9,
+    10,
+    10,
+    11,
+    13,
+    14,
+    16,
+    17,
+    17,
+    18,
+    20,
+    21,
+    23,
+    25,
+    26,
+    28,
+    29,
+    31,
+    33,
+    35,
+    37,
+    38,
+    40,
+    43,
+    45,
+    47,
+    49,
 )
 
 
@@ -2609,9 +2734,7 @@ def _qr_alignment_positions(version: int) -> list[int]:
     if version == 32:
         step = 26
     else:
-        step = (
-            (version * 4 + num_align * 2 + 1) // (num_align * 2 - 2) * 2
-        )
+        step = (version * 4 + num_align * 2 + 1) // (num_align * 2 - 2) * 2
     result = [6]
     pos = version * 4 + 10
     for _ in range(num_align - 1):
@@ -2745,19 +2868,33 @@ def _qr_penalty(modules: list[list[bool]]) -> int:
     for y in range(size - 1):
         for x in range(size - 1):
             c = modules[y][x]
-            if (
-                c == modules[y][x + 1]
-                == modules[y + 1][x]
-                == modules[y + 1][x + 1]
-            ):
+            if c == modules[y][x + 1] == modules[y + 1][x] == modules[y + 1][x + 1]:
                 penalty += 3
     pattern1 = (
-        True, False, True, True, True, False, True,
-        False, False, False, False,
+        True,
+        False,
+        True,
+        True,
+        True,
+        False,
+        True,
+        False,
+        False,
+        False,
+        False,
     )
     pattern2 = (
-        False, False, False, False, True, False, True,
-        True, True, False, True,
+        False,
+        False,
+        False,
+        False,
+        True,
+        False,
+        True,
+        True,
+        True,
+        False,
+        True,
     )
     for y in range(size):
         row = tuple(modules[y][x] for x in range(size))
@@ -2797,9 +2934,7 @@ def qr_matrix(text: str, mask_pattern: int | None = None) -> list[list[bool]]:
         for dy in range(-4, 5):
             for dx in range(-4, 5):
                 dist = max(abs(dx), abs(dy))
-                set_function(
-                    cx + dx, cy + dy, dist != 2 and dist != 4
-                )
+                set_function(cx + dx, cy + dy, dist != 2 and dist != 4)
     align = _qr_alignment_positions(version)
     for ay in align:
         for ax in align:
@@ -2852,11 +2987,11 @@ def qr_matrix(text: str, mask_pattern: int | None = None) -> list[list[bool]]:
     if version >= 7:
         bits = _qr_version_bits(version)
         for i in range(18):
-            bit = ((bits >> i) & 1) != 0
+            version_bit = ((bits >> i) & 1) != 0
             a = size - 11 + i % 3
             b = i // 3
-            set_function(a, b, bit)
-            set_function(b, a, bit)
+            set_function(a, b, version_bit)
+            set_function(b, a, version_bit)
 
     capacity = _qr_data_codewords(version)
     bits_list: list[int] = []
@@ -2888,9 +3023,7 @@ def qr_matrix(text: str, mask_pattern: int | None = None) -> list[list[bool]]:
     total_bits = len(codewords) * 8
 
     def data_bit(index: int) -> bool:
-        return (
-            (codewords[index >> 3] >> (7 - (index & 7))) & 1
-        ) != 0
+        return ((codewords[index >> 3] >> (7 - (index & 7))) & 1) != 0
 
     right = size - 1
     while right >= 1:
@@ -2920,7 +3053,8 @@ def qr_matrix(text: str, mask_pattern: int | None = None) -> list[list[bool]]:
         if best is None or score < best_penalty:
             best = candidate
             best_penalty = score
-    assert best is not None
+    if best is None:  # masks is always non-empty (range(8) or one pattern)
+        raise ValueError("no QR mask evaluated")
     return best
 
 
@@ -2934,11 +3068,7 @@ def render_qr_text(text: str, *, border: int = 4) -> str:
         for x in range(-border, size + border):
             top_dark = 0 <= y < size and 0 <= x < size and matrix[y][x]
             bottom_y = y + 1
-            bottom_dark = (
-                0 <= bottom_y < size
-                and 0 <= x < size
-                and matrix[bottom_y][x]
-            )
+            bottom_dark = 0 <= bottom_y < size and 0 <= x < size and matrix[bottom_y][x]
             if top_dark and bottom_dark:
                 row_chars.append("█")
             elif top_dark:
@@ -2951,9 +3081,7 @@ def render_qr_text(text: str, *, border: int = 4) -> str:
     return "\n".join(lines) + "\n"
 
 
-def build_pairing_qr_payload(
-    code: str, urls: Sequence[str]
-) -> str:
+def build_pairing_qr_payload(code: str, urls: Sequence[str]) -> str:
     """JSON payload opencode pairs into its QR code."""
     return json.dumps(
         {"code": code, "urls": list(urls)},
@@ -3061,9 +3189,9 @@ class PairingHelper:
         return self._done.wait(timeout)
 
     def _request_json(self, method: str, path: str) -> dict[str, object] | None:
-        credentials = base64.b64encode(
-            f"opencode:{self._password}".encode("utf-8")
-        ).decode("ascii")
+        credentials = base64.b64encode(f"opencode:{self._password}".encode()).decode(
+            "ascii"
+        )
         headers = {
             "Authorization": f"Basic {credentials}",
             "Accept": "application/json",
@@ -3167,7 +3295,7 @@ class PairingHelper:
                 for link in links:
                     print(f"Pairing link: {link}", file=sys.stderr)
                 return
-        except Exception as exc:  # pragma: no cover - defensive daemon guard
+        except Exception as exc:  # noqa: BLE001  # pragma: no cover - daemon guard
             print(
                 f"warning: pairing helper failed: {type(exc).__name__}: {exc}",
                 file=sys.stderr,
@@ -3329,7 +3457,9 @@ def read_status_line(fd: int, timeout: float) -> str | None:
 
 
 def run_bwrap(args: list[str], pass_fds: Sequence[int] = ()) -> int:
-    proc: subprocess.Popen[bytes] = subprocess.Popen(args, pass_fds=tuple(pass_fds))
+    proc: subprocess.Popen[bytes] = subprocess.Popen(  # nosec B603
+        args, pass_fds=tuple(pass_fds)
+    )
     return wait_bwrap_process(proc)
 
 
@@ -3436,9 +3566,7 @@ def wait_pasta_ready(
         if proc.poll() is not None:
             return False
         try:
-            with open(
-                pidfile, "r", encoding="utf-8", errors="replace"
-            ) as handle:
+            with open(pidfile, "r", encoding="utf-8", errors="replace") as handle:
                 if handle.read(64).strip():
                     return True
         except OSError:
@@ -3476,7 +3604,9 @@ def run_bwrap_proxy(
             except OSError:
                 pass
 
-        proc = subprocess.Popen(bwrap_args, pass_fds=tuple(pass_fds))
+        proc = subprocess.Popen(  # nosec B603  # fixed bwrap argv, no shell
+            bwrap_args, pass_fds=tuple(pass_fds)
+        )
         os.close(status_w)
         status_w = -1
 
@@ -3568,7 +3698,7 @@ def _start_pasta(
         publish_port=publish_port,
         publish_target_port=publish_target_port,
     )
-    return subprocess.Popen(
+    return subprocess.Popen(  # nosec B603  # resolved pasta argv, no shell
         pasta_cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -3603,7 +3733,7 @@ def _start_slirp(
         die(f"cannot open slirp4netns log {log_path}: {exc}")
     try:
         slirp_cmd = build_slirp_command(slirp_bin, child_pid, ready_w, exit_r)
-        net_proc = subprocess.Popen(
+        net_proc = subprocess.Popen(  # nosec B603  # resolved slirp argv, no shell
             slirp_cmd,
             stdin=subprocess.DEVNULL,
             stdout=log_fd,
@@ -3725,9 +3855,7 @@ def copy_config_tree(
                     if not resolved.is_relative_to(src_root):
                         continue
                     dest_target = dest_root / resolved.relative_to(src_root)
-                    target.symlink_to(
-                        os.path.relpath(dest_target, target.parent)
-                    )
+                    target.symlink_to(os.path.relpath(dest_target, target.parent))
                 elif entry.is_dir(follow_symlinks=False):
                     target.mkdir(mode=0o700)
                     copy_config_tree(
@@ -3863,6 +3991,7 @@ def main() -> int:
     # Capture before config files populate the environment: an explicit env
     # port must be distinguished from a YAML `network.port` when claiming one.
     env_port_raw = os.environ.get("OPENCODE_SANDBOX_NETWORK_PORT")
+    reject_legacy_env()
     apply_sandbox_config(project_dir)
     project_key = project_key_from_env(project_dir)
     sandbox_state_dir = SANDBOX_ROOT / project_key
@@ -3978,10 +4107,7 @@ def main() -> int:
         lan_enabled
         or (
             remote_pair
-            and (
-                net_mode == "host"
-                or (net_mode == "proxy" and net_backend == "pasta")
-            )
+            and (net_mode == "host" or (net_mode == "proxy" and net_backend == "pasta"))
         )
     )
     pair_state_path = SANDBOX_ROOT / PAIR_DIR_NAME / f"{project_key}.json"
@@ -4049,13 +4175,9 @@ def main() -> int:
             except OSError as exc:
                 die(f"cannot reset the {scope_label} identity: {exc}")
         # Drop atomic-write temp debris from a SIGKILL (never followed).
-        sweep_stale_files(
-            identity_dir, (f".{IDENTITY_STATE_NAME}.*.tmp",), max_age=0.0
-        )
+        sweep_stale_files(identity_dir, (f".{IDENTITY_STATE_NAME}.*.tmp",), max_age=0.0)
         try:
-            identity_state = load_identity_state(
-                identity_dir / IDENTITY_STATE_NAME
-            )
+            identity_state = load_identity_state(identity_dir / IDENTITY_STATE_NAME)
         except OSError as exc:
             die(f"cannot read identity state at {identity_dir}: {exc}")
         if remote_pair:
@@ -4066,7 +4188,8 @@ def main() -> int:
 
     lan_address: str | None = None
     if lan_enabled:
-        assert lan_spec is not None
+        if lan_spec is None:  # lan_enabled implies a spec; fail closed anyway
+            die("internal error: LAN enabled without a parsed spec")
         lan_address = resolve_lan_address(lan_spec)
 
     opencode_bin = shutil.which("opencode")
@@ -4121,10 +4244,7 @@ def main() -> int:
             source = str(HOME / ".config/opencode-sandbox" / CONFIG_FILE_NAME)
         else:
             source = "the configured port"
-        die(
-            f"port {lan_port} in lan conflicts with "
-            f"{source}={configured_port}"
-        )
+        die(f"port {lan_port} in lan conflicts with {source}={configured_port}")
     if lan_port is not None:
         sandbox_port = lan_port
     elif configured_port is not None:
@@ -4144,9 +4264,7 @@ def main() -> int:
         try:
             if identity_scope == "shared":
                 ensure_private_dir(target.parent)
-            sweep_stale_files(
-                target.parent, (f".{target.name}.*.tmp",), max_age=60.0
-            )
+            sweep_stale_files(target.parent, (f".{target.name}.*.tmp",), max_age=60.0)
             claim_config_port(
                 target,
                 sandbox_port,
@@ -4156,8 +4274,7 @@ def main() -> int:
             if lan_enabled:
                 die(f"cannot record the persistent port in {target}: {exc}")
             print(
-                f"warning: cannot record the persistent port in {target}: "
-                f"{exc}",
+                f"warning: cannot record the persistent port in {target}: {exc}",
                 file=sys.stderr,
             )
 
@@ -4168,10 +4285,7 @@ def main() -> int:
     ):
         replacement = pick_port(exclude=(sandbox_port,))
         if replacement is None:
-            die(
-                f"port {sandbox_port} is in use and no replacement could be "
-                "allocated"
-            )
+            die(f"port {sandbox_port} is in use and no replacement could be allocated")
         print(
             f"warning: port {sandbox_port} is in use on the host; using "
             f"{replacement} for this run (the desired port is unchanged)",
@@ -4183,7 +4297,8 @@ def main() -> int:
     # under the OpenTunnel hostname (opencode: https://<route>.<hostname>).
     remote_accepted = True
     if identity_active:
-        assert identity_dir is not None
+        if identity_dir is None:  # identity_active implies a dir; fail closed
+            die("internal error: identity active without a directory")
         state_password = identity_state.get("password")
         if isinstance(state_password, str):
             persisted_password = state_password
@@ -4212,9 +4327,7 @@ def main() -> int:
         if isinstance(stored_accepted, bool):
             remote_accepted = stored_accepted
         try:
-            write_identity_state(
-                identity_dir / IDENTITY_STATE_NAME, identity_state
-            )
+            write_identity_state(identity_dir / IDENTITY_STATE_NAME, identity_state)
         except OSError as exc:
             die(f"cannot write the persistent identity: {exc}")
     if remote_pair:
@@ -4386,9 +4499,7 @@ def main() -> int:
                 die(f"cannot prepare proxy directory {proxy_dir}: {exc}")
             proxy_log_path = proxy_dir / f"{project_key}.log"
             rotate_proxy_log(proxy_log_path)
-            sweep_stale_files(
-                proxy_dir, ("*.pasta.pid", "*.pasta.log", "*.slirp.log")
-            )
+            sweep_stale_files(proxy_dir, ("*.pasta.pid", "*.pasta.log", "*.slirp.log"))
 
             proxy = None
             for _ in range(8):
@@ -4412,8 +4523,8 @@ def main() -> int:
                 if publish_port is None:
                     die("could not allocate a host-loopback publish port")
             if lan_enabled:
-                assert lan_address is not None
-                assert publish_port is not None
+                if lan_address is None or publish_port is None:
+                    die("internal error: LAN relay needs an address and port")
                 lan_log_path = proxy_dir / f"{project_key}.lan.log"
                 rotate_proxy_log(lan_log_path)
                 lan_relay = LanRelay(
@@ -4552,7 +4663,7 @@ def main() -> int:
             "--dev",
             "/dev",
             "--tmpfs",
-            "/tmp",
+            SANDBOX_TMPFS_TARGET,
             "--tmpfs",
             str(HOME),
             "--bind",
@@ -4603,10 +4714,11 @@ def main() -> int:
             *command,
         ]
         if pair_available:
-            assert persisted_password is not None
+            if persisted_password is None:  # pairing needs a password; fail closed
+                die("internal error: pairing enabled without a password")
             if lan_enabled:
-                assert lan_address is not None
-                assert publish_port is not None
+                if lan_address is None or publish_port is None:
+                    die("internal error: LAN pairing needs an address and port")
                 pairing = PairingHelper(
                     "127.0.0.1",
                     publish_port,
@@ -4623,7 +4735,8 @@ def main() -> int:
                 if net_mode == "host":
                     connect_port = sandbox_port
                 else:
-                    assert publish_port is not None
+                    if publish_port is None:
+                        die("internal error: remote pairing needs a publish port")
                     connect_port = publish_port
                 pairing = PairingHelper(
                     "127.0.0.1",
@@ -4673,16 +4786,14 @@ def main() -> int:
                 extracted = extract_remote_identity(
                     per_run_service_path, remote_route_label
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001  # never mask the run's exit path
                 # Never let extraction diagnostics mask the run's exit path.
                 extracted = None
             if extracted is not None:
                 merged = dict(identity_state)
                 merged.update(extracted)
                 try:
-                    write_identity_state(
-                        identity_dir / IDENTITY_STATE_NAME, merged
-                    )
+                    write_identity_state(identity_dir / IDENTITY_STATE_NAME, merged)
                 except OSError as exc:
                     print(
                         f"warning: cannot persist the remote identity: {exc}",
@@ -4699,10 +4810,9 @@ def main() -> int:
         ):
             try:
                 tunnel_missing = (
-                    derive_tunnel_hostname(identity_dir / OPENTUNNEL_DIR_NAME)
-                    is None
+                    derive_tunnel_hostname(identity_dir / OPENTUNNEL_DIR_NAME) is None
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001  # never mask the run's exit path
                 tunnel_missing = False
             if tunnel_missing:
                 print(

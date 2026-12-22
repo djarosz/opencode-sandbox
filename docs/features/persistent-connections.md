@@ -52,8 +52,8 @@ explicitly enables a surface:
 
 A surface is enabled only by one of:
 
-- `OPENCODE_SANDBOX_REMOTE_PAIR=1` (remote), or
-- `OPENCODE_SANDBOX_LAN=<value>` (LAN),
+- `OPENCODE_SANDBOX_PAIRING_REMOTE=1` (remote), or
+- `OPENCODE_SANDBOX_PAIRING_LAN=<value>` (LAN),
 
 set in the process environment, the user config
 `~/.config/opencode-sandbox/opencode-sandbox.yaml`, or the project file
@@ -266,10 +266,10 @@ the launcher exits. Do not add the lock fd to `pass_fds`.
 
 | Env | YAML | Values | Default |
 | --- | --- | --- | --- |
-| `OPENCODE_SANDBOX_IDENTITY` | `identity` | `project`, `shared`, `off` | `project` |
-| `OPENCODE_SANDBOX_LAN` | `lan` | `off`, `auto`, `auto:<port>`, `<ipv4>`, `<ipv4>:<port>`, `0.0.0.0[:<port>]` | `off` |
-| `OPENCODE_SANDBOX_LAN_CORS` | `lan_cors` | list of origins, or space/comma-separated string | empty |
-| `OPENCODE_SANDBOX_IDENTITY_RESET` | — | `1` | unset |
+| `OPENCODE_SANDBOX_PROJECT_IDENTITY` | `identity` | `project`, `shared`, `off` | `project` |
+| `OPENCODE_SANDBOX_PAIRING_LAN` | `lan` | `off`, `auto`, `auto:<port>`, `<ipv4>`, `<ipv4>:<port>`, `0.0.0.0[:<port>]` | `off` |
+| `OPENCODE_SANDBOX_PAIRING_LAN_CORS` | `lan_cors` | list of origins, or space/comma-separated string | empty |
+| `OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET` | — | `1` | unset |
 
 Add all three env-mapped keys to `CONFIG_KEY_ENV`. There is no project-key
 restriction (`PROJECT_CONFIG_KEYS` is removed): the project file accepts every
@@ -293,7 +293,7 @@ read-only into the sandbox and must not move the shared endpoint (rule 8).
    `slirp4netns`; `auto` resolves to `pasta` or dies earlier).
 5. `lan` has an unsupported address (hostname, IPv6, `localhost`, unbindable
    IPv4). `0.0.0.0` is allowed.
-6. `lan` includes a port and it conflicts with `OPENCODE_SANDBOX_PORT` or a
+6. `lan` includes a port and it conflicts with `OPENCODE_SANDBOX_NETWORK_PORT` or a
    `port` in the applicable config file (different value).
 7. `lan: auto` and no private non-`lo` IPv4 can be found.
 8. `identity=shared` and a **project** file sets `port`: ignore that value
@@ -332,13 +332,13 @@ lan_cors:
 
 ```sh
 # Per-project identity, explicit LAN endpoint
-OPENCODE_SANDBOX_IDENTITY=project \
-OPENCODE_SANDBOX_LAN=192.168.1.10:42000 \
+OPENCODE_SANDBOX_PROJECT_IDENTITY=project \
+OPENCODE_SANDBOX_PAIRING_LAN=192.168.1.10:42000 \
 opencode-sandbox run "..."
 
 # Remote persistence, reset first
-OPENCODE_SANDBOX_REMOTE_PAIR=1 \
-OPENCODE_SANDBOX_IDENTITY_RESET=1 \
+OPENCODE_SANDBOX_PAIRING_REMOTE=1 \
+OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1 \
 opencode-sandbox pair --remote
 ```
 
@@ -421,7 +421,7 @@ Launcher-owned, written atomically, mode `0600`:
   per-run behaviour. Warn when `remote_pair`/`lan` is enabled.
 
 The effective `project_key` is `project_key_from_env()`; a custom
-`OPENCODE_SANDBOX_KEY` therefore gets an independent project identity.
+`OPENCODE_SANDBOX_PROJECT_KEY` therefore gets an independent project identity.
 
 ### 8.2 Locking
 
@@ -431,8 +431,8 @@ The effective `project_key` is `project_key_from_env()`; a custom
 
   ```
   another opencode-sandbox run holds the <project|shared> identity lock;
-  wait for it to exit, use OPENCODE_SANDBOX_KEY=<other> for an independent
-  identity, or set OPENCODE_SANDBOX_IDENTITY=off for a non-persistent session
+  wait for it to exit, use OPENCODE_SANDBOX_PROJECT_KEY=<other> for an independent
+  identity, or set OPENCODE_SANDBOX_PROJECT_IDENTITY=off for a non-persistent session
   ```
 
 - Keep the fd open for the whole run; close in `finally` after persisting the
@@ -458,13 +458,13 @@ The effective `project_key` is `project_key_from_env()`; a custom
 ### 9.1 Resolution order
 
 ```
-OPENCODE_SANDBOX_PORT (env)
+OPENCODE_SANDBOX_NETWORK_PORT (env)
   > explicit port inside `lan`
   > port: in the applicable YAML
   > auto-claim
 ```
 
-- If `lan` carries a port and `OPENCODE_SANDBOX_PORT`/`port` carries a
+- If `lan` carries a port and `OPENCODE_SANDBOX_NETWORK_PORT`/`port` carries a
   different value → fatal.
 - If `lan` carries a port, it is both the in-sandbox server port and the host
   relay port. The publish port is separate.
@@ -502,7 +502,7 @@ Rules:
   - LAN: fatal (the endpoint cannot be made stable).
   - Remote-only: warn and continue (the public tunnel hostname is stable; the
     local port may vary).
-- `OPENCODE_SANDBOX_PORT` or an existing `port` never rewrites the file.
+- `OPENCODE_SANDBOX_NETWORK_PORT` or an existing `port` never rewrites the file.
 - A re-pick (§9.3) never rewrites the file. The desired port can be reclaimed
   on a later run. To make a re-pick persistent, the user edits the value or
   removes the line to claim a new one.
@@ -640,7 +640,7 @@ tunnel identity have separate lifecycles:
 
 ### 11.4 Reset
 
-`OPENCODE_SANDBOX_IDENTITY_RESET=1`:
+`OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1`:
 
 - applies to the selected scope only;
 - acquires the lock first;
@@ -862,7 +862,7 @@ delete it.
 ### 14.6 Environment
 
 - Do not pass `XDG_DATA_HOME` (and ideally other `XDG_*`) through
-  `OPENCODE_SANDBOX_PASS_ENV`; add them to `RESERVED_ENV` or explicitly reject
+  `OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV`; add them to `RESERVED_ENV` or explicitly reject
   them so the tunnel identity path stays `$HOME/.local/share/opentunnel`.
 - The existing secret-name rejection and reserved env list are unchanged.
 
@@ -875,22 +875,22 @@ Use `die()` (stderr, exit 1) for all fatal cases. Suggested messages:
 - Identity lock busy:
   `another opencode-sandbox run holds the <scope> identity lock; ...`
 - Both surfaces:
-  `OPENCODE_SANDBOX_REMOTE_PAIR and OPENCODE_SANDBOX_LAN are mutually exclusive`
+  `OPENCODE_SANDBOX_PAIRING_REMOTE and OPENCODE_SANDBOX_PAIRING_LAN are mutually exclusive`
 - LAN mode unsupported:
-  `LAN access requires OPENCODE_SANDBOX_NET=proxy and the pasta backend`
+  `LAN access requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta backend`
 - Bad LAN address:
-  `invalid OPENCODE_SANDBOX_LAN: <value> (expected off|auto|<ipv4>[:port]|0.0.0.0[:port])`
+  `invalid OPENCODE_SANDBOX_PAIRING_LAN: <value> (expected off|auto|<ipv4>[:port]|0.0.0.0[:port])`
 - No private IPv4:
-  `OPENCODE_SANDBOX_LAN=auto found no private IPv4 LAN address; set it explicitly`
+  `OPENCODE_SANDBOX_PAIRING_LAN=auto found no private IPv4 LAN address; set it explicitly`
 - LAN port busy:
   `port <n> for LAN address <addr> is in use; stop the other process or change/remove port in <config>`
 - Port conflict:
-  `port <n> in lan conflicts with OPENCODE_SANDBOX_PORT=<m>`
+  `port <n> in lan conflicts with OPENCODE_SANDBOX_NETWORK_PORT=<m>`
 - Claim failure:
   LAN: `cannot record the persistent port in <config>: <err>`
   remote: warn and continue.
 - Corrupt identity:
-  `invalid identity state at <path>: <reason>; set OPENCODE_SANDBOX_IDENTITY_RESET=1 to re-pair`
+  `invalid identity state at <path>: <reason>; set OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1 to re-pair`
 - Remote identity missing with a stale route: warn and clear the route rather
   than waiting 3 minutes.
 
@@ -905,8 +905,8 @@ Warnings go to stderr and must not leak the password or private key.
 - `remote_pair` behaviour changes: password/port/route/tunnel identity
   persist; a second concurrent run of the same project (or any run in shared
   scope) fails fast. Document the escape hatches:
-  `OPENCODE_SANDBOX_KEY=<other>` for an independent identity, or
-  `OPENCODE_SANDBOX_IDENTITY=off` for a non-persistent session.
+  `OPENCODE_SANDBOX_PROJECT_KEY=<other>` for an independent identity, or
+  `OPENCODE_SANDBOX_PROJECT_IDENTITY=off` for a non-persistent session.
 - Existing users' first run after upgrade creates a fresh identity; clients
   re-pair once, then persist.
 - The opencode service config schema and the OpenTunnel storage path are

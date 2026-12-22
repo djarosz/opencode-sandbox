@@ -1,3 +1,6 @@
 __pycache__/
 tmp/
 .venv/
+.ruff_cache/
+.mypy_cache/
+opencode-sandbox.yaml

@@ -1,4 +1,4 @@
-# Terminal attachment (`OPENCODE_SANDBOX_TTY`)
+# Terminal attachment (`OPENCODE_SANDBOX_RUNTIME_TTY`)
 
 Status: **implemented** (unit/behavioural coverage in `tests/`; the resize
 behaviour itself is verified manually).
@@ -19,11 +19,11 @@ unconditionally.
 
 This feature puts terminal attachment behind a config key:
 
-- `OPENCODE_SANDBOX_TTY=isolated` (**default**): keep `bwrap --new-session`. The
+- `OPENCODE_SANDBOX_RUNTIME_TTY=isolated` (**default**): keep `bwrap --new-session`. The
   sandboxed command runs in its own terminal session, so the kernel blocks
   `TIOCSTI` keystroke injection into the host terminal. Cost: the TUI does not
   receive `SIGWINCH`, so resize renders incorrectly.
-- `OPENCODE_SANDBOX_TTY=shared`: drop `--new-session`. The sandbox stays in the
+- `OPENCODE_SANDBOX_RUNTIME_TTY=shared`: drop `--new-session`. The sandbox stays in the
   terminal's session, the TUI receives `SIGWINCH` and tracks resizes, and
   `TIOCSTI` is blocked by the seccomp filter (`ioctl` request `TIOCSTI` →
   `EPERM`) instead.
@@ -76,11 +76,11 @@ is kept as the default and only dropped when the filter replaces it.
 
 | Env | YAML | Values | Default |
 | --- | --- | --- | --- |
-| `OPENCODE_SANDBOX_TTY` | `tty` | `isolated`, `shared` | `isolated` |
+| `OPENCODE_SANDBOX_RUNTIME_TTY` | `tty` | `isolated`, `shared` | `isolated` |
 
 - Both files accept the key; precedence is the usual
   `env > ./opencode-sandbox.yaml > ~/.config/…/opencode-sandbox.yaml > built-in`.
-- Unknown value → `die("invalid OPENCODE_SANDBOX_TTY: '…' (expected isolated|shared)")`.
+- Unknown value → `die("invalid OPENCODE_SANDBOX_RUNTIME_TTY: '…' (expected isolated|shared)")`.
 - `tty` is a string key in `_config_file_value`; it is added to
   `CONFIG_KEY_ENV` and to `opencode-sandbox-sample.yaml` (pinned by the
   sample-coverage test).
@@ -88,12 +88,12 @@ is kept as the default and only dropped when the filter replaces it.
 ### 3.1 Validation / fail-closed rule
 
 `tty=shared` is only safe while the seccomp filter is active. If
-`open_seccomp_filter()` returns `None` — because `OPENCODE_SANDBOX_SECCOMP=0`
+`open_seccomp_filter()` returns `None` — because `OPENCODE_SANDBOX_RUNTIME_SECCOMP=0`
 or because `build_seccomp_filter()` has no table for the architecture — the
 launcher dies instead of running without any `TIOCSTI` guard:
 
 ```
-OPENCODE_SANDBOX_TTY=shared needs the seccomp filter to block TIOCSTI (ioctl);
+OPENCODE_SANDBOX_RUNTIME_TTY=shared needs the seccomp filter to block TIOCSTI (ioctl);
 enable seccomp or use tty=isolated
 ```
 
@@ -118,7 +118,7 @@ and the fail-closed check runs right after the seccomp filter is created:
 if seccomp_file is not None:
     ...pass_fds.append(seccomp_fd)
 elif tty_mode == "shared":
-    die("OPENCODE_SANDBOX_TTY=shared needs the seccomp filter ...")
+    die("OPENCODE_SANDBOX_RUNTIME_TTY=shared needs the seccomp filter ...")
 ```
 
 Everything else in the argv (namespaces, `--die-with-parent`, binds, `--seccomp`,
@@ -207,7 +207,7 @@ Unit / behavioural (`tests/test_opencode_sandbox.py`):
   (including empty, case variants and whitespace) rejected; YAML value honoured
   with env taking precedence.
 - `CliBehaviourTest`: invalid value dies; `tty=shared` with
-  `OPENCODE_SANDBOX_SECCOMP=0` dies with the fail-closed message.
+  `OPENCODE_SANDBOX_RUNTIME_SECCOMP=0` dies with the fail-closed message.
 - `BwrapArgvTest`: `--new-session` present by default (`isolated`) and absent
   for `tty=shared` (still present in the default isolation-flag assertion).
 - `SeccompFilterTest`: `ioctl(TIOCSTI=0x5412)` → `EPERM`; `ioctl(TIOCGWINSZ)`
@@ -219,7 +219,7 @@ Unit / behavioural (`tests/test_opencode_sandbox.py`):
 Manual:
 
 - Run `opencode-sandbox` in a `tmux` pane; resize the window and split/resize
-  panes; with `OPENCODE_SANDBOX_TTY=shared` the TUI reflows each time, with
+  panes; with `OPENCODE_SANDBOX_RUNTIME_TTY=shared` the TUI reflows each time, with
   `isolated` it does not.
 
 ---
