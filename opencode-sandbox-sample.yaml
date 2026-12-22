@@ -2,16 +2,17 @@
 #
 # Copy to one of:
 #   ~/.config/opencode-sandbox/opencode-sandbox.yaml   (user-wide, all keys)
-#   ./opencode-sandbox.yaml                            (project; only port and
-#                                                       tunnel_idle are allowed)
+#   ./opencode-sandbox.yaml                            (project, all keys;
+#                                                       overrides the user file)
 #
 # Precedence (highest to lowest):
 #   real env var > ./opencode-sandbox.yaml > ~/.config/opencode-sandbox/opencode-sandbox.yaml > built-in default
 #
-# The project-local file is untrusted (the project tree is writable inside the
-# sandbox and may come from an untrusted repository), so it may only set port
-# and tunnel_idle. Setting any other key there is a fatal error; keep the
-# isolation-affecting keys below in the user-wide file or the environment.
+# Both files accept every key. The project-local file is untrusted repository
+# content: it is bind-mounted read-only into the sandbox (an empty read-only
+# placeholder is mounted when it is absent), so the sandboxed workload can
+# neither modify nor create it. Any write-back (the persistent port) happens
+# host-side before the sandbox starts.
 #
 # Real OPENCODE_SANDBOX_* environment variables always override the value
 # from this file (including overriding it with an empty string). Unknown keys,

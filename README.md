@@ -136,16 +136,15 @@ so clients reconnect.
 ### YAML config file
 
 Settings can also be placed in `~/.config/opencode-sandbox/opencode-sandbox.yaml`
-(user-wide, all keys) or `./opencode-sandbox.yaml` (project; overrides the user
-file per key). Real `OPENCODE_SANDBOX_*` environment variables always take
-precedence. Because the project tree is writable from inside the sandbox and may
-come from an untrusted repository, the project file may only set `port` and
-`tunnel_idle`; isolation-affecting keys (`net`, `net_backend`, `allow_hosts`,
-`key`, `remote_pair`, `seccomp`, `pass_env`, `identity`, `lan`, `lan_cors`) are
-rejected there and must be set in the user config or environment. The file is
-parsed with a small built-in YAML-subset reader (comments, scalars, booleans,
-ints/floats, quoted strings, block/flow lists; no nested mappings, anchors or
-tabs). Unknown keys, wrong types and malformed YAML are fatal.
+(user-wide, all keys) or `./opencode-sandbox.yaml` (project, all keys; overrides
+the user file per key). Real `OPENCODE_SANDBOX_*` environment variables always
+take precedence. The project file is untrusted repository content, so it is
+bind-mounted read-only into the sandbox (an empty read-only placeholder when it
+is absent): the sandboxed workload can neither modify nor create it, and any
+write-back (the persistent port) happens host-side before the sandbox starts.
+The file is parsed with a small built-in YAML-subset reader (comments, scalars,
+booleans, ints/floats, quoted strings, block/flow lists; no nested mappings,
+anchors or tabs). Unknown keys, wrong types and malformed YAML are fatal.
 
 ```yaml
 net: proxy                 # proxy | offline | host
@@ -194,11 +193,13 @@ confidentiality boundary:
 - `slirp4netns` is weaker than `pasta`: it NATs the sandbox and can reach host
   loopback at `10.0.2.2` and the public internet, which the allowlist does not
   constrain unless the nftables egress filter is installed. Prefer `pasta`.
-- `./opencode-sandbox.yaml` is project-local, untrusted input: it may only set
-  `port` and `tunnel_idle`, so an untrusted repository or the sandboxed workload
-  cannot use it to weaken network, seccomp, env, remote-pair, identity or LAN
-  isolation on a later run. Isolation-affecting settings belong in the user
-  config or env.
+- `./opencode-sandbox.yaml` is project-local, untrusted input but accepts every
+  key. It is mounted read-only into the sandbox (an empty read-only placeholder
+  when it is absent), so the sandboxed workload cannot modify or create it, and
+  the launcher's only write (the persistent port) happens host-side before the
+  sandbox starts. A config an untrusted repository ships is still applied as-is:
+  review it before running an untrusted project, since it can weaken network,
+  seccomp, env, remote-pair, identity or LAN isolation.
 - Persistent identities live in `~/.local/state/opencode-sandbox/identity/` and
   are never bound into the sandbox; only the OpenTunnel key/certificate
   directory is exposed there (writable). The sandbox password and route are

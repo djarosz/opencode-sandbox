@@ -1768,38 +1768,44 @@ class SandboxConfigTest(unittest.TestCase):
                     sandbox.os.environ["OPENCODE_SANDBOX_TUNNEL_IDLE"], "120"
                 )
 
-    def test_project_config_rejects_isolation_keys(self) -> None:
-        cases = {
-            "net": "host\n",
-            "net_backend": "slirp4netns\n",
-            "allow_hosts": "evil.example\n",
-            "key": "other\n",
-            "remote_pair": "true\n",
-            "seccomp": "false\n",
-            "pass_env": "EDITOR\n",
-            "identity": "shared\n",
-            "lan": "auto\n",
-            "lan_cors": "http://evil.example\n",
-        }
-        for key, value in cases.items():
-            with self.subTest(key=key):
-                with tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
-                    project = root / "project"
-                    project.mkdir()
-                    self.write_file(
-                        project / "opencode-sandbox.yaml", f"{key}: {value}"
-                    )
-                    stderr = io.StringIO()
-                    with redirect_stderr(stderr):
-                        with self.assertRaises(SystemExit):
-                            sandbox.load_sandbox_config(project, root / "home")
-                    message = stderr.getvalue()
-                    self.assertIn(
-                        f"config key {key!r} is not allowed in project config",
-                        message,
-                    )
-                    self.assertIn("port, tunnel_idle", message)
+    def test_project_config_allows_isolation_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            project = root / "project"
+            project.mkdir()
+            self.write_file(
+                home / ".config/opencode-sandbox/opencode-sandbox.yaml",
+                "net: offline\n",
+            )
+            self.write_file(
+                project / "opencode-sandbox.yaml",
+                "net: host\n"
+                "net_backend: slirp4netns\n"
+                "allow_hosts: evil.example\n"
+                "key: other\n"
+                "remote_pair: true\n"
+                "seccomp: false\n"
+                "pass_env: EDITOR\n"
+                "identity: shared\n"
+                "lan: auto\n"
+                "lan_cors: http://evil.example\n",
+            )
+            self.assertEqual(
+                sandbox.load_sandbox_config(project, home),
+                {
+                    "net": "host",
+                    "net_backend": "slirp4netns",
+                    "allow_hosts": "evil.example",
+                    "key": "other",
+                    "remote_pair": "true",
+                    "seccomp": "0",
+                    "pass_env": "EDITOR",
+                    "identity": "shared",
+                    "lan": "auto",
+                    "lan_cors": "http://evil.example",
+                },
+            )
 
     def test_empty_env_var_still_takes_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2193,6 +2199,27 @@ class BwrapArgvTest(unittest.TestCase):
         config = str(self.home / ".config/opencode")
         binds = self.config_binds(self.argv())
         self.assertEqual(binds, [["--ro-bind", config, config]])
+
+    def test_project_config_is_bound_read_only(self) -> None:
+        config = self.project / "opencode-sandbox.yaml"
+        config.write_text("tunnel_idle: 60\n", encoding="utf-8")
+        self.assertEqual(self.run_script().returncode, 0)
+        self.assertIn(
+            ["--ro-bind-try", str(config), str(config)],
+            self.bind_pairs(self.argv(), "--ro-bind-try"),
+        )
+        self.assertTrue(config.exists())
+
+    def test_absent_project_config_gets_readonly_placeholder(self) -> None:
+        config = self.project / "opencode-sandbox.yaml"
+        self.assertFalse(config.exists())
+        self.assertEqual(self.run_script().returncode, 0)
+        self.assertIn(
+            ["--ro-bind-try", str(config), str(config)],
+            self.bind_pairs(self.argv(), "--ro-bind-try"),
+        )
+        # The empty mountpoint placeholder is removed host-side after the run.
+        self.assertFalse(config.exists())
 
     def test_remote_pair_binds_a_writable_config_copy(self) -> None:
         result = self.run_script({"OPENCODE_SANDBOX_REMOTE_PAIR": "true"})
@@ -3048,7 +3075,7 @@ class CliBehaviourTest(unittest.TestCase):
         self.assert_dies(result, "invalid OPENCODE_SANDBOX_PORT: 0")
         self.assertFalse((self.root / "argv.txt").exists())
 
-    def test_project_yaml_config_cannot_weaken_isolation(self) -> None:
+    def test_project_yaml_config_applies_isolation_keys(self) -> None:
         (self.root / "opencode-sandbox.yaml").write_text(
             "net: host\n", encoding="utf-8"
         )
@@ -3058,8 +3085,12 @@ class CliBehaviourTest(unittest.TestCase):
                 "BWRAP_ARGV_OUT": str(self.root / "argv.txt"),
             }
         )
-        self.assert_dies(result, "config key 'net' is not allowed in project config")
-        self.assertFalse((self.root / "argv.txt").exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.root / "argv.txt").read_text(encoding="utf-8").splitlines()
+        # `net: host` from the project file is honoured (no netns), and the
+        # project config itself is bound read-only.
+        self.assertNotIn("--unshare-net", args)
+        self.assertIn("--ro-bind-try", args)
 
     def test_user_yaml_config_is_applied(self) -> None:
         user_config = self.home / ".config/opencode-sandbox/opencode-sandbox.yaml"
@@ -4392,6 +4423,15 @@ def main():
             except OSError as exc:
                 print("FAILED %s %s" % (path, type(exc).__name__))
         return 0
+    if command == "write-file":
+        try:
+            with open(sys.argv[2], "w", encoding="utf-8") as handle:
+                handle.write("x")
+        except OSError as exc:
+            print("FAILED " + type(exc).__name__)
+        else:
+            print("WROTE")
+        return 0
     if command == "proxy-fetch":
         try:
             with urllib.request.urlopen(sys.argv[2], timeout=10) as response:
@@ -4497,6 +4537,20 @@ class SandboxE2ETest(unittest.TestCase):
             (self.project / "project-marker").is_file(), self.output(result)
         )
         self.assertFalse((self.home / "home-marker").exists(), self.output(result))
+
+    def test_e2e_project_config_is_read_only(self) -> None:
+        config = self.project / "opencode-sandbox.yaml"
+        config.write_text("tunnel_idle: 60\n", encoding="utf-8")
+        result = self.run_sandbox("write-file", str(config))
+        self.assertIn("FAILED", result.stdout, self.output(result))
+        self.assertEqual(config.read_text(encoding="utf-8"), "tunnel_idle: 60\n")
+
+    def test_e2e_absent_project_config_cannot_be_created(self) -> None:
+        config = self.project / "opencode-sandbox.yaml"
+        self.assertFalse(config.exists())
+        result = self.run_sandbox("write-file", str(config))
+        self.assertIn("FAILED", result.stdout, self.output(result))
+        self.assertFalse(config.exists(), self.output(result))
 
     def test_e2e_host_etc_is_not_visible(self) -> None:
         result = self.run_sandbox("read-file", "/etc/passwd")

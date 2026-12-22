@@ -99,19 +99,19 @@ Configuration files:
   The same settings can be set in YAML instead of the environment. The
   launcher reads ~/.config/opencode-sandbox/opencode-sandbox.yaml (all keys)
   and then ./opencode-sandbox.yaml (project, overrides the user file per key).
-  Because the project tree is writable from inside the sandbox and may come
-  from an untrusted repository, the project file may only set port and
-  tunnel_idle; isolation-affecting keys (net, net_backend, allow_hosts, key,
-  remote_pair, seccomp, pass_env, identity, lan, lan_cors) are rejected there
-  and must be set in the user config or environment. Keys are net,
-  net_backend, allow_hosts (string or list), key, port, remote_pair (bool),
-  seccomp (bool), pass_env (string or list), tunnel_idle (number), identity
-  (project|shared|off), lan (off|auto|<ipv4>[:port]|0.0.0.0[:port]) and
-  lan_cors (string or list). Real OPENCODE_SANDBOX_* environment variables
-  always take precedence over file values. Unknown keys, wrong types and
-  malformed YAML are fatal. The file is parsed by a small built-in
-  YAML-subset reader (comments, scalars, block/flow lists; no nested
-  mappings, anchors or tabs).
+  Both files accept every key; there is no project-only restriction. The
+  project file is untrusted repository content, so it is bind-mounted
+  read-only into the sandbox (an empty read-only placeholder is mounted when
+  it is absent): the sandboxed workload can neither modify nor create it, and
+  any write-back (the persistent port) happens host-side before the sandbox
+  starts. Keys are net, net_backend, allow_hosts (string or list), key, port,
+  remote_pair (bool), seccomp (bool), pass_env (string or list), tunnel_idle
+  (number), identity (project|shared|off), lan
+  (off|auto|<ipv4>[:port]|0.0.0.0[:port]) and lan_cors (string or list). Real
+  OPENCODE_SANDBOX_* environment variables always take precedence over file
+  values. Unknown keys, wrong types and malformed YAML are fatal. The file is
+  parsed by a small built-in YAML-subset reader (comments, scalars, block/flow
+  lists; no nested mappings, anchors or tabs).
 
 The sandboxed process starts from a cleared environment: only HOME, PATH,
 SDKMAN_DIR, JAVA_HOME, the proxy variables and a small locale/terminal
@@ -345,9 +345,9 @@ RESERVED_ENV = frozenset(
 # (user-wide) and ./opencode-sandbox.yaml (project, overrides per key),
 # parsed with a small built-in YAML-subset reader (stdlib only). Keys map to
 # the same settings as the OPENCODE_SANDBOX_* env vars; real env vars always
-# win over file values. The project tree is writable from inside the sandbox
-# and may come from an untrusted repository, so the project config is
-# untrusted: it may only set non-isolation settings (PROJECT_CONFIG_KEYS).
+# win over file values. Both files accept every key. The project file is
+# untrusted repository content, so it is bound read-only into the sandbox (see
+# main()) and any write-back is host-side before the sandbox starts.
 CONFIG_FILE_NAME = "opencode-sandbox.yaml"
 CONFIG_KEY_ENV: dict[str, str] = {
     "net": "OPENCODE_SANDBOX_NET",
@@ -363,11 +363,6 @@ CONFIG_KEY_ENV: dict[str, str] = {
     "lan": "OPENCODE_SANDBOX_LAN",
     "lan_cors": "OPENCODE_SANDBOX_LAN_CORS",
 }
-# Project-local config is untrusted: only settings that cannot weaken
-# isolation (port and tunnel_idle) are allowed there; network, allowlist,
-# seccomp, env passthrough, state key, remote pairing, identity persistence and
-# LAN exposure are user-config/env only.
-PROJECT_CONFIG_KEYS = frozenset({"port", "tunnel_idle"})
 _YAML_INT_RE = re.compile(r"[+-]?[0-9]+")
 _YAML_FLOAT_RE = re.compile(
     r"[+-]?(?:(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
@@ -916,9 +911,7 @@ def _config_file_value(key: str, value: object, source: str) -> str:
     raise AssertionError(f"unhandled config key {key!r}")
 
 
-def read_sandbox_config_file(
-    path: Path, allowed_keys: frozenset[str] | None = None
-) -> dict[str, str]:
+def read_sandbox_config_file(path: Path) -> dict[str, str]:
     """Read one config file into env-var-shaped string values."""
     source = str(path)
     try:
@@ -936,12 +929,6 @@ def read_sandbox_config_file(
                 f"unknown config key {key!r} in {source} "
                 f"(supported: {', '.join(CONFIG_KEY_ENV)})"
             )
-        if allowed_keys is not None and key not in allowed_keys:
-            die(
-                f"config key {key!r} is not allowed in project config {source} "
-                f"(allowed: {', '.join(sorted(allowed_keys))}; set it in the "
-                "user config or environment)"
-            )
         result[key] = _config_file_value(key, value, source)
     return result
 
@@ -957,10 +944,8 @@ def sandbox_config_paths(project_dir: Path, home: Path | None = None) -> list[Pa
 def load_sandbox_config(project_dir: Path, home: Path | None = None) -> dict[str, str]:
     """Merge config files; the project file overrides the user file per key."""
     merged: dict[str, str] = {}
-    project = project_dir / CONFIG_FILE_NAME
     for path in sandbox_config_paths(project_dir, home):
-        allowed = PROJECT_CONFIG_KEYS if path == project else None
-        merged.update(read_sandbox_config_file(path, allowed_keys=allowed))
+        merged.update(read_sandbox_config_file(path))
     return merged
 
 
@@ -1001,9 +986,7 @@ def load_sandbox_config_parts(
         read_sandbox_config_file(user_path) if user_path.is_file() else {}
     )
     project = (
-        read_sandbox_config_file(project_path, allowed_keys=PROJECT_CONFIG_KEYS)
-        if project_path.is_file()
-        else {}
+        read_sandbox_config_file(project_path) if project_path.is_file() else {}
     )
     return user, project
 
@@ -3505,6 +3488,11 @@ def main() -> int:
     pass_fds: list[int] = []
     command = [str(opencode_real), *sys.argv[1:]]
 
+    # The project config file is untrusted repository content: mount it
+    # read-only into the sandbox so the workload cannot weaken a later run.
+    project_config = project_dir / CONFIG_FILE_NAME
+    created_project_config = False
+
     if net_mode == "host":
         net_resolv_binds += [
             "--ro-bind-try",
@@ -3516,6 +3504,26 @@ def main() -> int:
         ]
 
     try:
+        # When the project config is absent, create an empty placeholder to
+        # serve as a read-only mountpoint (so the workload cannot create the
+        # file either). The placeholder is removed, best effort, after the
+        # sandbox exits; a leftover empty file from a SIGKILL is harmless. The
+        # persistent-port write-back above already ran host-side, before this
+        # bind.
+        if not project_config.exists():
+            try:
+                fd = os.open(
+                    project_config,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                )
+                os.close(fd)
+                created_project_config = True
+            except OSError:
+                # No mountpoint means the path cannot be made read-only; fall
+                # back to leaving it to the sandbox (best effort only).
+                created_project_config = False
+
         if net_mode == "proxy":
             proxy_dir = SANDBOX_ROOT / "proxy"
             try:
@@ -3686,6 +3694,9 @@ def main() -> int:
             "--bind",
             str(project_dir),
             str(project_dir),
+            "--ro-bind-try",
+            str(project_config),
+            str(project_config),
             *config_bind,
             "--bind",
             str(SHARE_DIR),
@@ -3825,6 +3836,14 @@ def main() -> int:
             try:
                 if service_mountpoint.stat().st_size == 0:
                     service_mountpoint.unlink()
+            except OSError:
+                pass
+        if created_project_config:
+            # Remove the read-only placeholder we created; the sandbox may
+            # still hold it mounted in its own namespace.
+            try:
+                if project_config.stat().st_size == 0:
+                    project_config.unlink()
             except OSError:
                 pass
         if sandbox_config_dir is not None:

@@ -7,6 +7,10 @@ and the security model live in `README.md` — read it there instead of duplicat
 here. Invariants when editing: the `opencode-sandbox` script is the whole product,
 stdlib-only Python 3.10+, single file, no build step or packaging.
 
+## Git
+Never run `git commit` or `git push`. The user owns all committing and pushing;
+leave the changes in the working tree.
+
 ## Layout
 - `opencode-sandbox` — the whole launcher (~3850 lines, executable, extensions-less module).
 - `opencode-sandbox-sample.yaml` — full example config; keep in sync when supported parameters change (pinned by a test).
@@ -17,7 +21,7 @@ No CI, Makefile, or packaging files. Keep it that way unless asked; keep `README
 
 ## Tests
 Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
-`README.md` → Testing. Baseline: 304 tests, 21 skipped (all E2E), ~18s. Keep green.
+`README.md` → Testing. Baseline: 308 tests, 23 skipped (all E2E), ~18s. Keep green.
 
 ## Architecture map (by region, line refs drift; re-grep names)
 - Constants / env schema: top block (`DEFAULT_ALLOW_HOSTS`, `BLOCKED_NETWORKS`, `ENV_PASSTHROUGH`, `RESERVED_ENV`, `KEY_PATTERN`, `SENSITIVE_ENV_PATTERN`); env is parsed in `main()`.
@@ -25,7 +29,7 @@ Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
 - Allowlist matching: `split_patterns`, `matches_host`, `is_public_ip` (blocks `BLOCKED_NETWORKS` even on allowlisted hosts).
 - `SandboxProxy` — asyncio HTTPS/`CONNECT` proxy on host loopback, single unauthenticated listener, allowlist + `MAX_TUNNELS` + `TUNNEL_IDLE_TIMEOUT` (0 disables). Runs in a daemon thread; `start()`/`stop()`.
 - Network backends: `select_net_backend`, `build_pasta_command`, `build_slirp_command`, `run_bwrap_proxy`, `_start_pasta`, `_start_slirp`, plus slirp nft egress filter (`build_slirp_egress_rules`, `install_slirp_egress_filter`).
-- Config/remote-pair machinery: `prepare_writable_config_dir`, `setup_remote_pair_config`, `copy_config_tree`, `write_sandbox_service_config`, `write_sdk_shim`; YAML config: `parse_sandbox_yaml`, `read_sandbox_config_file`, `load_sandbox_config`, `load_sandbox_config_parts`, `apply_sandbox_config` (project file restricted to `PROJECT_CONFIG_KEYS`).
+- Config/remote-pair machinery: `prepare_writable_config_dir`, `setup_remote_pair_config`, `copy_config_tree`, `write_sandbox_service_config`, `write_sdk_shim`; YAML config: `parse_sandbox_yaml`, `read_sandbox_config_file`, `load_sandbox_config`, `load_sandbox_config_parts`, `apply_sandbox_config` (both files accept all keys; the project file is bound read-only into the sandbox).
 - Persistent identity (default-deny: only when `remote_pair` or `lan` is enabled): `selected_identity_scope`, `identity_dir_path`, `acquire_identity_lock`, `load_identity_state`/`write_identity_state`, `reset_identity`, `derive_remote_route` (tunnel hostname is authoritative), `extract_remote_identity`, `claim_config_port`. Store is `SANDBOX_ROOT/identity/` with a `project-<key>/` or `shared/` child; only `opentunnel/` is bound into the sandbox.
 - LAN surface: `parse_lan_spec`, `parse_lan_cors`, `discover_lan_ip`/`resolve_lan_address`, `LanRelay` (host LAN address -> pasta-published `127.0.0.1:<publish>`), `print_lan_pairing`; `build_pasta_command` adds `-t 127.0.0.1/<publish>:<lan_port>` + `--host-lo-to-ns-lo` only for LAN, keeping `--splice-only`.
 - Process/status helpers: `run_bwrap`, `wait_bwrap_supervised`, `read_status_line`, `terminate_process`, `log_tail`.
@@ -38,7 +42,8 @@ Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
 - `bwrap` argv order and mount setup matter; comments explain why (e.g. mountpoint creation for read-only `service.json`, `--unshare-user`+uid 0 so the net helper gets `CAP_SYS_ADMIN` for `setns`).
 - Per-run files are PID-suffixed (`service-config-<pid>.json`, `config-<pid>`, `.net-sync-*`) so concurrent launches for one project don't clash; stale sweeps clean SIGKILL debris.
 - Files written by the launcher use `O_NOFOLLOW` and mode `0o600`/`0o700` (`write_file_nofollow`, `write_private_text`).
-- Tests load the script as a module via `SourceFileLoader` (never run `main()`), plus black-box runs with a temp `HOME`; they never write into the repo.
+- Tests load the script as a module via `SourceFileLoader` (never run `main()`), plus black-box runs with a temp `HOME`.
+- Temporary and scratch files (test artifacts included) belong under the repo-local `tmp/` directory, which is gitignored; keep `tmp/` in `.gitignore` and never scatter temp files elsewhere in the repo.
 
 ## Change checklist
 1. Edit `opencode-sandbox`; keep it stdlib-only and a single file.

@@ -55,10 +55,9 @@ A surface is enabled only by one of:
 - `OPENCODE_SANDBOX_REMOTE_PAIR=1` (remote), or
 - `OPENCODE_SANDBOX_LAN=<value>` (LAN),
 
-set in the process environment **or** the user config
-`~/.config/opencode-sandbox/opencode-sandbox.yaml`. The project-local
-`./opencode-sandbox.yaml` MUST NOT enable either surface; it remains limited to
-`port` and `tunnel_idle`.
+set in the process environment, the user config
+`~/.config/opencode-sandbox/opencode-sandbox.yaml`, or the project file
+`./opencode-sandbox.yaml` (which is bound read-only into the sandbox).
 
 `identity: project` is the default **scope**, not an enablement. Without a
 surface it is inert. `identity: shared` likewise. `identity: off` is an
@@ -231,7 +230,8 @@ From the `opencode` 2.6.7 binary:
 
 - Appending a top-level `port: N` to an existing user or project YAML
   (comments, block lists, flow lists) parses correctly.
-- `port` is allowed in the project file; `net`, `allow_hosts`, etc. are not.
+- `port` is allowed in the project file; every other key is too (the project
+  file is bound read-only into the sandbox, so the workload cannot change it).
 - A duplicate `port` key is a fatal parser error. The claim helper must parse
   and check for an existing `port` **before** appending.
 - `port: auto` is **not** a supported value; absence of `port` means auto.
@@ -264,13 +264,15 @@ the launcher exits. Do not add the lock fd to `pass_fds`.
 | `OPENCODE_SANDBOX_LAN_CORS` | `lan_cors` | list of origins, or space/comma-separated string | empty |
 | `OPENCODE_SANDBOX_IDENTITY_RESET` | — | `1` | unset |
 
-Add all three env-mapped keys to `CONFIG_KEY_ENV`. Add **none** of them to
-`PROJECT_CONFIG_KEYS`; the project file must reject them. `identity_reset` is
-env-only and is not a YAML key (a YAML occurrence is an unknown-key error).
+Add all three env-mapped keys to `CONFIG_KEY_ENV`. There is no project-key
+restriction (`PROJECT_CONFIG_KEYS` is removed): the project file accepts every
+key, including these. `identity_reset` is env-only and is not a YAML key (a
+YAML occurrence is an unknown-key error).
 
 Both surfaces default to off. `identity` is a **scope selector**, not an
 enablement: it has no effect unless `remote_pair` or `lan` is explicitly
-enabled. The project-local file cannot enable either surface.
+enabled. The project-local file can enable either surface; it is bound
+read-only into the sandbox and must not move the shared endpoint (rule 8).
 
 ### 6.2 Validation rules (all fatal)
 
@@ -304,10 +306,11 @@ Existing precedence is unchanged:
 real env var > ./opencode-sandbox.yaml > ~/.config/opencode-sandbox/opencode-sandbox.yaml > built-in
 ```
 
-New keys are isolation-affecting and are **user/env-only**. `port` and
-`tunnel_idle` remain project-settable. The write-back of `port` into the
-applicable config file (§9.2) is the only launcher write into a config file;
-for project scope it is also the only launcher write into the project tree.
+Every key is project-settable. The project file is bound read-only into the
+sandbox (an empty read-only placeholder is mounted when it is absent), so the
+sandboxed workload cannot weaken a later run. The write-back of `port` into the
+applicable config file (§9.2) is the only launcher write into a config file and
+happens host-side before the sandbox starts.
 
 ### 6.4 Examples
 
@@ -820,7 +823,9 @@ delete it.
 - The sandbox can replace the tunnel key/route, changing the next run's
   identity (DoS/impersonation within the sandbox trust domain). Validate the
   route shape; do not treat the tunnel dir as host-trusted.
-- The project YAML `port` is sandbox-writable but not isolation-affecting.
+- The project YAML is bound read-only into the sandbox: the workload can
+  neither modify nor create it (an empty read-only placeholder covers the
+  absent case).
 
 ### 14.4 LAN exposure
 
@@ -906,8 +911,8 @@ Default posture:
 - a plain run (no `remote_pair`, no `lan`) creates no identity dir, acquires
   no lock, starts no relay, adds no OpenTunnel allowlist hosts, claims/writes
   no YAML, and binds no host LAN port.
-- the project file rejects `identity`/`lan`/`lan_cors`; only env or the user
-  config can enable a surface.
+- the project file accepts `identity`/`lan`/`lan_cors` (all keys) and is bound
+  read-only into the sandbox; a surface can be enabled from it.
 - `identity` alone (with no surface) is inert.
 
 Configuration:
@@ -916,7 +921,8 @@ Configuration:
 - `lan` parsing: `off`, `auto`, `auto:<port>`, IP, IP:port, `0.0.0.0`.
 - mutual exclusion with `remote_pair`.
 - LAN rejected for offline/host/slirp.
-- project file rejects `identity`/`lan`/`lan_cors`; allows `port`.
+- project file accepts every key (`identity`/`lan`/`lan_cors` included) and is
+  bound read-only; allows `port`.
 - invalid CORS origins.
 - `identity_reset` env-only.
 
