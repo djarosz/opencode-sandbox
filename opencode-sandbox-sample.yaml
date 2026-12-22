@@ -85,8 +85,8 @@ pairing:
 
   # CORS origins allowed for browser clients on the LAN (the opencode service
   # config requires an array). Values: list of http(s) origins, or one
-  # space/comma-separated string; no paths or credentials. Env-only alternative:
-  # OPENCODE_SANDBOX_PAIRING_LAN_CORS.
+  # space/comma-separated string; no paths or credentials.
+  # Env override: OPENCODE_SANDBOX_PAIRING_LAN_CORS
   lan_cors: []
 
 project:
