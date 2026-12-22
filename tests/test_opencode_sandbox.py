@@ -252,7 +252,32 @@ class ProjectKeyTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("OPENCODE_SANDBOX_PROJECT_KEY", None)
             key = sandbox.project_key_from_env(Path("/tmp/project"))
-        self.assertEqual(key, hashlib.sha256(b"/tmp/project").hexdigest()[:16])
+        expected = "project-" + hashlib.sha256(b"/tmp/project").hexdigest()[:16]
+        self.assertEqual(key, expected)
+
+    def test_default_key_normalizes_basename(self) -> None:
+        cases = {
+            Path("/tmp/My Project"): "My_Project",
+            Path("/tmp/a(b)c+d"): "a_b_c_d",
+            Path("/tmp/.hidden"): "hidden",
+            Path("/tmp/-leading"): "leading",
+            Path("/tmp/" + "x" * 80): "x" * 47,
+        }
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENCODE_SANDBOX_PROJECT_KEY", None)
+            for path, stem in cases.items():
+                with self.subTest(path=path):
+                    key = sandbox.project_key_from_env(path)
+                    digest = hashlib.sha256(str(path).encode()).hexdigest()[:16]
+                    self.assertEqual(key, f"{stem}-{digest}")
+                    self.assertLessEqual(len(key), 64)
+                    self.assertRegex(key, r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+    def test_default_key_root_falls_back_to_hash(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENCODE_SANDBOX_PROJECT_KEY", None)
+            key = sandbox.project_key_from_env(Path("/"))
+        self.assertEqual(key, hashlib.sha256(b"/").hexdigest()[:16])
 
     def test_valid_keys_are_accepted(self) -> None:
         for key in ("good-key_1.2", "a" * 64, "0abc"):
@@ -3251,7 +3276,9 @@ class CliBehaviourTest(unittest.TestCase):
         root = self.home / ".local/state/opencode-sandbox"
         entries = [entry for entry in root.iterdir() if entry.is_dir()]
         self.assertEqual(len(entries), 1, entries)
-        self.assertRegex(entries[0].name, r"^[0-9a-f]{16}$")
+        self.assertRegex(
+            entries[0].name, r"^[A-Za-z0-9][A-Za-z0-9._-]*-[0-9a-f]{16}$"
+        )
 
     def test_project_yaml_config_is_applied(self) -> None:
         (self.root / "opencode-sandbox.yaml").write_text(

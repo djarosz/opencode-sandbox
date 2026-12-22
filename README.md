@@ -133,7 +133,7 @@ dynamic and never written back to YAML.
 | `OPENCODE_SANDBOX_NETWORK_MODE` | `proxy` | Network mode: `proxy`, `offline`, or `host`. |
 | `OPENCODE_SANDBOX_NETWORK_BACKEND` | `auto` | Userspace helper for `proxy` mode: `auto` (require pasta, fail closed), `pasta`, or `slirp4netns` (weaker, opt-in). |
 | `OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS` | provider list | Space/comma-separated host allowlist; exact hosts and `*.domain`. Empty is a fatal error in `proxy` mode. |
-| `OPENCODE_SANDBOX_PROJECT_KEY` | hash of project path | Override the per-project state key. Must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` and must not be the reserved names `identity`, `proxy` or `pair`. |
+| `OPENCODE_SANDBOX_PROJECT_KEY` | basename + path hash | Override the per-project state key. Default is the project directory basename (spaces/disallowed chars normalized to `_`, capped at 47 chars) plus `-` and the first 16 hex chars of sha256 of the project path. Must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` and must not be the reserved names `identity`, `proxy` or `pair`. |
 | `OPENCODE_SANDBOX_NETWORK_PORT` | random 42000–49999 | In-sandbox opencode server port (1–65535). With a persistent identity it is claimed on first use and written back to the config file. |
 | `OPENCODE_SANDBOX_PAIRING_REMOTE` | off | `1`/`true`/`yes`/`on` enables OpenTunnel remote pairing and auto-pairing links. |
 | `OPENCODE_SANDBOX_PROJECT_IDENTITY` | `project` | Persistence scope: `project`, `shared`, or `off`. Inert unless remote pairing or LAN is enabled. |

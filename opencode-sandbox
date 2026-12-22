@@ -30,7 +30,9 @@ Environment variables:
       runs unfiltered.
   OPENCODE_SANDBOX_PROJECT_KEY
       Override the per-project key used for the sandbox state directory.
-      Default: first 16 hex chars of sha256(project directory path).
+      Default: `<basename>-<first 16 hex chars of sha256(project directory
+      path)>`, with spaces and other disallowed characters in the basename
+      replaced by `_` and the basename capped at 47 characters.
       Must match [A-Za-z0-9][A-Za-z0-9._-]{0,63} and must not be `identity`,
       `proxy` or `pair` (reserved launcher-owned entries under the sandbox root);
       the key
@@ -1175,11 +1177,22 @@ def reject_legacy_env() -> None:
             )
 
 
+def default_project_key(project_dir: Path) -> str:
+    """Default per-project key: normalized basename plus path hash."""
+    digest = hashlib.sha256(str(project_dir).encode()).hexdigest()[:16]
+    stem = project_dir.name.replace(" ", "_")
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem)
+    stem = re.sub(r"^[^A-Za-z0-9]+", "", stem)[:47]
+    if not stem:
+        return digest
+    return f"{stem}-{digest}"
+
+
 def project_key_from_env(project_dir: Path) -> str:
     """Per-project sandbox key used as a single path component."""
     raw = os.environ.get("OPENCODE_SANDBOX_PROJECT_KEY")
     if raw is None:
-        return hashlib.sha256(str(project_dir).encode()).hexdigest()[:16]
+        return default_project_key(project_dir)
     if not KEY_PATTERN.fullmatch(raw):
         die(
             f"invalid OPENCODE_SANDBOX_PROJECT_KEY: {raw!r} "
