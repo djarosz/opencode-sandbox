@@ -146,10 +146,13 @@ OPENCODE_SANDBOX_NETWORK_MODE=offline opencode-sandbox run "..."
 OPENCODE_SANDBOX_NETWORK_MODE=host opencode-sandbox run "..."
 ```
 
-### Extending the allowlist
+### Overriding the allowlist
+
+`OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS` replaces the default allowlist (it does
+not append to it). Include any default hosts you still need:
 
 ```sh
-OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS="api.example.com *.example.com" \
+OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS="api.example.com *.example.com openrouter.ai models.dev" \
   opencode-sandbox run "..."
 ```
 
@@ -218,6 +221,10 @@ the user file per key). Real `OPENCODE_SANDBOX_*` environment variables override
 both files per key. Precedence, highest to lowest: environment variable →
 project config file → user config file → built-in default.
 
+See [`opencode-sandbox-sample.yaml`](opencode-sandbox-sample.yaml) for every
+parameter, accepted values, defaults (including the default allowlist) and the
+environment variable that overrides each one.
+
 The project file is untrusted repository content, so it is
 bind-mounted read-only into the sandbox (an empty read-only placeholder when it
 is absent): the sandboxed workload can neither modify nor create it, and any
@@ -227,84 +234,14 @@ booleans, ints/floats, quoted strings, block/flow lists and one level of nested
 mapping; no deeper nesting, anchors or tabs). Unknown groups/keys, wrong types
 and malformed YAML are fatal.
 
-```yaml
-network:
-  mode: proxy              # proxy | offline | host
-  backend: auto            # auto | pasta | slirp4netns
-  allow_hosts:             # list or a space/comma-separated string
-    - openrouter.ai
-    - models.dev
-    - "*.opencode.ai"
-  port: 42000              # optional, 1-65535
-  tunnel_idle: 1800        # seconds; 0 disables
-
-pairing:
-  remote: false            # true | false
-  lan: off                 # off | auto | <ipv4>[:port] | 0.0.0.0[:port]
-  lan_cors: []             # list or comma-separated http(s) origins
-
-project:
-  key: opencode-sandbox-key # optional state-dir key
-  identity: project        # project | shared | off
-
-runtime:
-  seccomp: true            # false disables the seccomp filter
-  tty: isolated            # isolated | shared
-  extra_env:               # list or comma-separated string
-    - EDITOR
-    - PAGER
-```
-
-Settings are grouped one level deep and each leaf maps to
-`OPENCODE_SANDBOX_<GROUP>_<LEAF>`: `network.mode` →
-`OPENCODE_SANDBOX_NETWORK_MODE`, `network.backend` →
-`OPENCODE_SANDBOX_NETWORK_BACKEND`, `network.allow_hosts` →
-`OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS`, `network.port` →
-`OPENCODE_SANDBOX_NETWORK_PORT`, `network.tunnel_idle` →
-`OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE`, `pairing.remote` →
-`OPENCODE_SANDBOX_PAIRING_REMOTE`, `pairing.lan` →
-`OPENCODE_SANDBOX_PAIRING_LAN`, `pairing.lan_cors` →
-`OPENCODE_SANDBOX_PAIRING_LAN_CORS`, `project.key` →
-`OPENCODE_SANDBOX_PROJECT_KEY`, `project.identity` →
-`OPENCODE_SANDBOX_PROJECT_IDENTITY`, `runtime.seccomp` →
-`OPENCODE_SANDBOX_RUNTIME_SECCOMP`, `runtime.tty` →
-`OPENCODE_SANDBOX_RUNTIME_TTY`, `runtime.extra_env` →
-`OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV`. `project.identity_reset` is not a YAML
-key: identity reset is environment-only (`OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET`).
-`project.identity` and `pairing.lan` values are case-sensitive and must be lowercase.
-
-Flat (pre-grouping) keys are rejected as unknown; rename them to the grouped
-form above.
-
-See `opencode-sandbox-sample.yaml` in the repository for the full example.
-
-### Environment variables
-
-These environment variables override the matching YAML config keys above (and
-are the only way to set the env-only entries).
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `OPENCODE_SANDBOX_NETWORK_MODE` | `proxy` | Network mode: `proxy`, `offline`, or `host`. Overrides `network.mode`. |
-| `OPENCODE_SANDBOX_NETWORK_BACKEND` | `auto` | Userspace helper for `proxy` mode: `auto` (require pasta, fail closed), `pasta`, or `slirp4netns` (weaker, opt-in). Overrides `network.backend`. |
-| `OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS` | provider list | Space/comma-separated host allowlist; exact hosts and `*.domain`. Empty is a fatal error in `proxy` mode. Overrides `network.allow_hosts`. |
-| `OPENCODE_SANDBOX_PROJECT_KEY` | basename + path hash | Override the per-project state key. Default is the project directory basename (spaces/disallowed chars normalized to `_`, capped at 47 chars) plus `-` and the first 16 hex chars of sha256 of the project path. Must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` and must not be the reserved names `identity`, `proxy` or `pair`. Overrides `project.key`. |
-| `OPENCODE_SANDBOX_NETWORK_PORT` | random 42000–49999 | In-sandbox opencode server port (1–65535). With a persistent identity it is claimed on first use and written back to the config file. Overrides `network.port`. |
-| `OPENCODE_SANDBOX_PAIRING_REMOTE` | off | `1`/`true`/`yes`/`on` enables OpenTunnel remote pairing and auto-pairing links. Overrides `pairing.remote`. |
-| `OPENCODE_SANDBOX_PROJECT_IDENTITY` | `project` | Persistence scope: `project`, `shared`, or `off`. Inert unless remote pairing or LAN is enabled. Overrides `project.identity`. |
-| `OPENCODE_SANDBOX_PAIRING_LAN` | `off` | LAN access: `off`, `auto`, `auto:<port>`, `<ipv4>[:port]`, or `0.0.0.0[:port]`. Requires `proxy` + pasta; mutually exclusive with remote pairing. Overrides `pairing.lan`. |
-| `OPENCODE_SANDBOX_PAIRING_LAN_CORS` | _(none)_ | Space/comma-separated HTTP(S) origins allowed for LAN browser clients. Overrides `pairing.lan_cors`. |
-| `OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET` | unset | `1` removes the selected scope's password and OpenTunnel identity (forces re-pairing). Env-only. |
-| `OPENCODE_SANDBOX_RUNTIME_SECCOMP` | on | `0` disables the extra seccomp filter. Overrides `runtime.seccomp`. |
-| `OPENCODE_SANDBOX_RUNTIME_TTY` | `isolated` | Terminal attachment. `isolated` runs the sandboxed command in its own terminal session (bwrap `--new-session`), blocking `TIOCSTI` injection but breaking TUI resize in tmux/terminals; `shared` keeps the TUI in the terminal's session so resizing works and blocks `TIOCSTI` via the seccomp filter instead (fatal with `runtime.seccomp: false`). Overrides `runtime.tty`. |
-| `OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV` | _(none)_ | Extra env var names to forward (e.g. `"EDITOR, PAGER"`). Secret-like names are rejected. Overrides `runtime.extra_env`. |
-| `OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE` | `1800` | Seconds without traffic before a proxy tunnel closes. `0` disables the limit. Overrides `network.tunnel_idle`. |
-| `SDKMAN_DIR` | `$HOME/.sdkman` | SDKMAN directory; its `var/` is bound writable when present. Env-only. |
-| `JAVA_HOME` | `$SDKMAN_DIR/candidates/java/current` | Java home added to the sandbox `PATH`. Env-only. |
+Settings are grouped one level deep (`<group>.<leaf>`); each leaf maps to
+`OPENCODE_SANDBOX_<GROUP>_<LEAF>`. Flat (pre-grouping) keys are rejected as
+unknown. Identity reset is environment-only
+(`OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1`) and is not a YAML key.
 
 The sandboxed process starts from a cleared environment: only `HOME`, `PATH`,
-`SDKMAN_DIR`, `JAVA_HOME`, the proxy variables, and a small locale/terminal
-passthrough list are forwarded. The in-sandbox `service.json` gets a
+the proxy variables, and a small locale/terminal passthrough list are
+forwarded. The in-sandbox `service.json` gets a
 sandbox-only password and never the host one; with a persistent identity
 (remote pairing or LAN) the password, route and endpoint are reused across runs
 so clients reconnect.

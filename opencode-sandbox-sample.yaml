@@ -6,7 +6,14 @@
 #                                                       overrides the user file)
 #
 # Precedence (highest to lowest):
-#   real env var > ./opencode-sandbox.yaml > ~/.config/opencode-sandbox/opencode-sandbox.yaml > built-in default
+#   env var > ./opencode-sandbox.yaml
+#           > ~/.config/opencode-sandbox/opencode-sandbox.yaml
+#           > built-in default
+#
+# Every key below is annotated with:
+#   Values   - accepted values
+#   Default  - value used when neither config file sets the key
+#   Env      - OPENCODE_SANDBOX_* environment variable that overrides it
 #
 # Both files accept every key. The project-local file is untrusted repository
 # content: it is bind-mounted read-only into the sandbox (an empty read-only
@@ -14,31 +21,50 @@
 # neither modify nor create it. Any write-back (the persistent port) happens
 # host-side before the sandbox starts.
 #
-# Real OPENCODE_SANDBOX_* environment variables always override the value
-# from this file (including overriding it with an empty string). Settings are
+# Real OPENCODE_SANDBOX_* environment variables always override the value from
+# both files (including overriding it with an empty string). Settings are
 # grouped one level deep; each leaf maps to OPENCODE_SANDBOX_<GROUP>_<LEAF>
-# (e.g. network.mode -> OPENCODE_SANDBOX_NETWORK_MODE). Unknown groups/keys,
-# wrong types and malformed YAML are fatal. Parsed by a built-in YAML-subset
-# reader: comments, scalars, booleans, ints/floats, quoted strings, block lists,
-# one-line flow lists and one level of nested mapping only.
+# (for example network.mode -> OPENCODE_SANDBOX_NETWORK_MODE). Unknown
+# groups/keys, wrong types and malformed YAML are fatal. Parsed by a built-in
+# YAML-subset reader: comments, scalars, booleans, ints/floats, quoted strings,
+# block lists, one-line flow lists and one level of nested mapping only.
+#
+# Environment-only (no YAML key):
+#   OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1 removes the selected scope's
+#   password and OpenTunnel identity (forces re-pairing).
 
+# =============================================================================
+# network - outbound network isolation
+# =============================================================================
 network:
   # Network isolation mode.
-  # Values: proxy (allowlisted CONNECT proxy, requires pasta) | offline (no
-  # network, loopback only) | host (share host network, legacy, no isolation).
-  # Env override: OPENCODE_SANDBOX_NETWORK_MODE
+  #   Values:  proxy | offline | host
+  #            proxy   - allowlisted CONNECT proxy (requires pasta)
+  #            offline - no network, loopback only
+  #            host    - share host network (legacy, no isolation)
+  #   Default: proxy
+  #   Env:     OPENCODE_SANDBOX_NETWORK_MODE
   mode: proxy
 
   # Userspace network helper used in proxy mode.
-  # Values: auto (require pasta, fail closed if missing) | pasta (splice-only,
-  # forwards only the proxy port) | slirp4netns (weaker, opt-in NAT fallback).
-  # Env override: OPENCODE_SANDBOX_NETWORK_BACKEND
+  #   Values:  auto | pasta | slirp4netns
+  #            auto         - require pasta, fail closed if missing
+  #            pasta        - splice-only, forwards only the proxy port
+  #            slirp4netns  - weaker, opt-in NAT fallback
+  #   Default: auto
+  #   Env:     OPENCODE_SANDBOX_NETWORK_BACKEND
   backend: auto
 
-  # Proxy host allowlist: list of hosts, or one space/comma-separated string.
-  # Supports exact hosts and wildcard subdomains ("*.example.com"); wildcards do
-  # not match the bare apex domain. Empty is a fatal error in proxy mode.
-  # Env override: OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS
+  # Proxy host allowlist. Setting this replaces the default list below (it
+  # does not append to it). Wildcards (*.example.com) do not match the bare
+  # apex domain. Empty is a fatal error in proxy mode.
+  #   Values:  list of hosts, or one space/comma-separated string
+  #   Default: openrouter.ai models.dev ollama.com *.ollama.com
+  #            registry.ollama.ai opencode.ai *.opencode.ai
+  #            mcp.exa.ai mcp.firecrawl.dev search.parallel.ai
+  #            api.perplexity.ai api.tavily.com agent.tinyfish.ai
+  #            api.anthropic.com
+  #   Env:     OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS
   allow_hosts:
     - openrouter.ai
     - models.dev
@@ -56,77 +82,105 @@ network:
     - api.anthropic.com
 
   # In-sandbox opencode server port.
-  # Values: integer 1-65535. Default: random free port in 42000-49999.
-  # Env override: OPENCODE_SANDBOX_NETWORK_PORT
+  #   Values:  integer 1-65535
+  #   Default: random free port in 42000-49999 (claimed and written back to
+  #            the config file on first use with a persistent identity)
+  #   Env:     OPENCODE_SANDBOX_NETWORK_PORT
   port: 42000
 
   # Per-tunnel idle limit for the proxy.
-  # Values: non-negative finite number of seconds; 0 disables the limit.
-  # Default: 1800.
-  # Env override: OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE
+  #   Values:  non-negative finite number of seconds; 0 disables the limit
+  #   Default: 1800
+  #   Env:     OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE
   tunnel_idle: 1800
 
+# =============================================================================
+# pairing - opt-in remote and LAN endpoints (mutually exclusive)
+# =============================================================================
 pairing:
   # Enable OpenTunnel remote pairing and automatic one-time pairing links.
-  # Values: true | false. true gives the sandbox a writable copy of the opencode
-  # config tree, adds remote-pair hosts to the proxy allowlist, injects a stable
-  # remote route label and prints/writes one pairing link host-side; this exposes
-  # the sandbox server to the internet. Default: false.
-  # Env override: OPENCODE_SANDBOX_PAIRING_REMOTE (truthy: 1, true, yes, on)
+  # Gives the sandbox a writable copy of the opencode config tree, adds the
+  # remote-pair relay hosts to the proxy allowlist, injects a stable remote
+  # route label, and prints/writes one pairing link host-side. This exposes
+  # the sandbox server to the internet.
+  #   Values:  true | false
+  #   Default: false
+  #   Env:     OPENCODE_SANDBOX_PAIRING_REMOTE (truthy: 1, true, yes, on)
   remote: false
 
-  # LAN access (mutually exclusive with remote). Requires network.mode: proxy
-  # and the pasta backend. Values: off | auto | auto:<port> | <ipv4>[:port] |
-  # 0.0.0.0[:port]. `auto` binds the discovered private IPv4 and is not written
-  # back. The launcher prints/writes one automatic pairing link host-side.
-  # Default: off.
-  # Env override: OPENCODE_SANDBOX_PAIRING_LAN
+  # LAN access through the host relay (mutually exclusive with remote).
+  # Requires network.mode: proxy and the pasta backend. Prints/writes one
+  # automatic pairing link host-side. `auto` binds the discovered private IPv4
+  # and is never written back to YAML. Plain HTTP; protected only by the
+  # sandbox password.
+  #   Values:  off | auto | auto:<port> | <ipv4>[:port] | 0.0.0.0[:port]
+  #   Default: off
+  #   Env:     OPENCODE_SANDBOX_PAIRING_LAN
   lan: off
 
   # CORS origins allowed for browser clients on the LAN (the opencode service
-  # config requires an array). Values: list of http(s) origins, or one
-  # space/comma-separated string; no paths or credentials.
-  # Env override: OPENCODE_SANDBOX_PAIRING_LAN_CORS
+  # config requires an array). No paths or credentials.
+  #   Values:  list of http(s) origins, or one space/comma-separated string
+  #   Default: [] (none)
+  #   Env:     OPENCODE_SANDBOX_PAIRING_LAN_CORS
   lan_cors: []
 
+# =============================================================================
+# project - per-project state key and persistent identity scope
+# =============================================================================
 project:
-  # Per-project state directory key.
-  # Values: string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63} (single path
-  # component; no separators or ".."; `identity`, `proxy` and `pair` are reserved).
-  # Default: first 16 hex chars of sha256(project directory path).
-  # Env override: OPENCODE_SANDBOX_PROJECT_KEY
-  key: my-project-key
+  # Per-project state directory key (single path component; no separators or
+  # "..").
+  #   Values:  string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}; `identity`,
+  #            `proxy` and `pair` are reserved
+  #   Default: <basename>-<first 16 hex chars of sha256(project path)>, with
+  #            the basename normalized to [A-Za-z0-9._-] and capped at 47 chars
+  #   Env:     OPENCODE_SANDBOX_PROJECT_KEY
+  key: opencode-sandbox-key
 
-  # Persistent identity scope for remote/LAN reconnection.
-  # Values: project (one identity per project sandbox key) | shared (one identity
-  # for all projects, one active run at a time) | off (no persistence). This is a
-  # scope selector, not an enablement: it only matters when remote or lan is
-  # enabled. Default: project.
-  # Env override: OPENCODE_SANDBOX_PROJECT_IDENTITY
+  # Persistent identity scope for remote/LAN reconnection. A scope selector,
+  # not an enablement: it only matters when remote or lan is enabled. Values
+  # are case-sensitive and must be lowercase.
+  #   Values:  project | shared | off
+  #            project - one identity per project sandbox key
+  #            shared  - one identity for all projects, one active run at a
+  #                      time
+  #            off     - no persistence (random per-run password/port)
+  #   Default: project
+  #   Env:     OPENCODE_SANDBOX_PROJECT_IDENTITY
   identity: project
 
+# =============================================================================
+# runtime - process and terminal isolation
+# =============================================================================
 runtime:
   # Extra seccomp syscall filter (defense in depth).
-  # Values: true | false. false disables the filter (sets SECCOMP=0).
-  # Env override: OPENCODE_SANDBOX_RUNTIME_SECCOMP (0 disables; default enabled)
+  #   Values:  true | false (false disables the filter)
+  #   Default: true
+  #   Env:     OPENCODE_SANDBOX_RUNTIME_SECCOMP (0 disables; enabled by default)
   seccomp: true
 
   # Terminal attachment mode.
-  # Values: isolated (own terminal session via bwrap --new-session; the kernel
-  # blocks TIOCSTI keystroke injection, but the TUI does not receive SIGWINCH so
-  # resizes render incorrectly; default) | shared (stay in the terminal's session
-  # so the TUI tracks resizes; TIOCSTI is blocked by the seccomp filter instead,
-  # and the launcher fails closed if that filter is unavailable).
-  # Env override: OPENCODE_SANDBOX_RUNTIME_TTY
+  #   Values:  isolated | shared
+  #            isolated - own terminal session (bwrap --new-session); kernel
+  #                       blocks TIOCSTI keystroke injection, but the TUI does
+  #                       not receive SIGWINCH so resizes render incorrectly
+  #            shared   - stays in the terminal's session so the TUI tracks
+  #                       resizes; TIOCSTI is blocked by the seccomp filter
+  #                       instead, and the launcher fails closed if the filter
+  #                       is unavailable
+  #   Default: isolated
+  #   Env:     OPENCODE_SANDBOX_RUNTIME_TTY
   tty: isolated
 
   # Extra host env var names forwarded into the sandbox, on top of the built-in
-  # locale/terminal passthrough list.
-  # Values: list of strings, or one space/comma-separated string. Each name must
-  # match [A-Za-z_][A-Za-z0-9_]*; HOME, PATH, SDKMAN_DIR, JAVA_HOME and proxy
-  # variables cannot be overridden; secret-like names (API_KEY, TOKEN, SECRET,
-  # PASSWORD, etc.) are rejected. Values appear in the process argv.
-  # Env override: OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV
+  # locale/terminal passthrough list. HOME, PATH and the proxy variables cannot
+  # be overridden. Secret-like names (API_KEY, TOKEN, SECRET, PASSWORD, etc.)
+  # are rejected. Values appear in the process argv.
+  #   Values:  list of names, or one space/comma-separated string; each name
+  #            must match [A-Za-z_][A-Za-z0-9_]*
+  #   Default: [] (none)
+  #   Env:     OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV
   extra_env:
     - EDITOR
     - PAGER
