@@ -208,10 +208,17 @@ Verified with a throwaway `HOME` and the real background service:
 - `--remote` and `--url` are mutually exclusive
   (`Error: --remote cannot be combined with --url`).
 - `--url` accepts an HTTP(S) URL or a host; a LAN URL is valid.
-- Remote pairing waits for `server.info().urls` to contain a URL whose
-  **hostname equals `remote.route`**. Therefore `remote.route` is the tunnel
-  hostname; the tunnel identity's `hostname` is the source of truth.
+- opencode builds the public URL as `https://<remote.route>.<tunnel.hostname>`
+  and validates `remote.route` as a single DNS label (no dots). The launcher
+  therefore persists a stable route label (16 hex chars) separately from the
+  tunnel hostname in `opentunnel/*/tunnel.json`.
+- `server.info().urls` advertises that public URL once the tunnel connects;
+  `opencode pair --remote` waits for it.
 - `remote !== undefined` already implies consent in the pair code.
+- The launcher auto-pairs host-side by calling `GET /api/info` then
+  `POST /api/pair` (Basic auth `opencode:<sandbox password>`) against the
+  loopback-published sandbox server and printing/writing
+  `<url>/auth/connect/<code>` (single-use, expires in ~5 minutes).
 
 ### 5.5 OpenTunnel identity storage
 
@@ -376,7 +383,7 @@ Launcher-owned, written atomically, mode `0600`:
 ```json
 {
   "password": "<64 lowercase hex>",
-  "remote": { "route": "abc123.opentunnel.xyz" },
+  "remote": { "route": "abc123def4567890" },
   "remoteAccepted": true
 }
 ```
@@ -385,8 +392,9 @@ Launcher-owned, written atomically, mode `0600`:
 - `remote` and `remoteAccepted` are present only for remote identities.
 - **Do not store** `port`, `hostname`, `cors`, or `env` here. The port comes
   from config; `cors` comes from `lan_cors`; the server binds loopback.
-- `remote` is a cache/consistency field; the tunnel identity's `hostname`
-  is authoritative (§11.2).
+- `remote.route` is a stable route label (no dots); the OpenTunnel identity's
+  `hostname` is read separately from `opentunnel/*/tunnel.json`. Legacy
+  full-hostname route values are replaced with a fresh label at startup.
 
 ### 7.3 Ownership, modes, safe I/O
 
@@ -546,7 +554,7 @@ Remote mode additionally:
 
 ```json
 {
-  "remote": { "route": "abc123.opentunnel.xyz" },
+  "remote": { "route": "abc123def4567890" },
   "remoteAccepted": true
 }
 ```
@@ -578,10 +586,10 @@ After the sandboxed process exits and before deleting the per-run config copy:
 
 - Read the per-run `service.json`.
 - In remote mode only, extract `remote` and `remoteAccepted`.
-  - `remote` must be an object with a string `route` matching the hostname
-    pattern.
-  - If the tunnel identity has a `hostname`, the extracted route must equal
-    it; otherwise ignore the extracted value and keep the identity-derived
+  - `remote` must be an object with a string `route` that is a valid route
+    label (one DNS label, no dots).
+  - If a launcher-owned route label was injected, the extracted route must
+    equal it; otherwise ignore the extracted value and keep the persisted
     route (§11.2).
 - Do **not** extract `password`, `port`, `hostname`, `cors`, or `env`.
 - Merge with the launcher-owned state atomically. On read/parse failure, keep
@@ -603,36 +611,31 @@ After the sandboxed process exits and before deleting the per-run config copy:
   the identity-derived `remote` route.
 - Keep the existing writable per-run config copy.
 
-### 11.2 Route derivation (identity is authoritative)
+### 11.2 Route derivation (route label is launcher-owned)
 
-`remote.route` is the tunnel hostname; `opencode pair --remote` waits for a
-server URL with that hostname.
+opencode treats `remote.route` as a route label under the OpenTunnel hostname
+(`https://<route>.<hostname>`), not as the full hostname. The label and the
+tunnel identity have separate lifecycles:
 
-On start, inspect the identity:
-
-1. List `opentunnel/*/` profile directories (sorted; `default` first).
-2. Read `tunnel.json` (preferred) or `pending.json` with `O_NOFOLLOW`.
-3. Collect `hostname` values.
-4. Choose:
-   - the profile whose hostname equals the persisted `remote.route`; else
-   - the `default` profile; else
-   - the first sorted profile; warn if several are present.
-5. If a hostname is found:
-   - inject `remote = {"route": hostname}`;
-   - if the persisted route differs or is missing, persist the corrected value.
-6. If no identity hostname is found:
-   - do **not** inject `remote` (a stale route would make `pair --remote`
-     wait 3 minutes and fail);
-   - if a persisted `remote` exists, clear it from the run and from the
-     persisted state, and warn: the tunnel identity is missing, re-pair.
-7. `remoteAccepted`: inject the persisted value when `remote` is injected.
-   `remote` itself implies consent in the pair code; `remote_pair=1` is the
-   launcher gate.
+1. On start, read the persisted `remote.route` from the identity state.
+2. If it is a valid route label, reuse it; this keeps the public URL stable
+   across runs.
+3. If it is missing or a legacy full hostname (contains a dot), generate a new
+   label (`secrets.token_hex(8)`) and persist it, warning when replacing a
+   legacy value.
+4. Inject `remote = {"route": label}` into the per-run `service.json` so the
+   server connects the OpenTunnel tunnel on startup (provisioning its identity
+   in the bound `opentunnel/` directory if absent). With `identity: off`, use a
+   fresh per-run label and ephemeral tunnel identity.
+5. `remoteAccepted`: inject the persisted value when present, defaulting true.
+   `remote_pair=1` remains the launcher gate. Offline mode cannot reach the
+   relay; slirp4netns has no host-loopback publish for auto-pairing.
 
 ### 11.3 Exit
 
 - Extract and validate `remote`/`remoteAccepted` (§10.3).
-- Persist the route if it matches the identity hostname.
+- Persist the route label when it matches the launcher-owned label (or when no
+  label was injected and the sandbox created a valid one).
 - Do not persist anything from `hostname`/`port`/`password`/`cors`.
 
 ### 11.4 Reset
@@ -729,18 +732,30 @@ Keep `--splice-only`, `-4`, `-u none`, `-U none`, and the existing
 ### 12.5 Pairing
 
 Because the netns has only `lo`, the sandbox cannot advertise a LAN IP. The
-launcher prints:
+launcher prints the stable endpoint and creates the one-time link itself:
 
 ```
+Pairing link file: ~/.local/state/opencode-sandbox/pair/<key>.json
 LAN: http://<ip>:<lan_port>
-Pair inside the sandbox: opencode pair --url http://<ip>:<lan_port>
+Pairing link: http://<ip>:<lan_port>/auth/connect/<code>
 ```
 
 - For `auto` or an explicit IP: print that IP.
 - For `0.0.0.0`: print every private non-`lo` IPv4.
 - Mention `lan_cors` if browser clients are used.
+- A host-side daemon thread polls `GET /api/info` on the pasta-published
+  loopback port, calls `POST /api/pair` once, prints the link once on stderr,
+  and atomically writes `{"mode", "links", "created_at", "expires_at"}` (0600,
+  outside the sandbox state bind) to the pairing state file, plus a
+  terminal-scannable QR code of opencode's compact JSON payload
+  `{"code": ..., "urls": [...]}` to `<key>-qr.txt` (0600; Unicode half blocks,
+  4-module quiet border). The same helper
+  runs for `remote_pair`, waiting for a public tunnel URL in `/api/info`
+  (proxy mode publishes the sandbox loopback port with pasta; host mode uses
+  the server's host-loopback port).
 - The pair link is one-time and expires; the saved endpoint/password is what
-  persists.
+  persists. The launcher skips auto-pairing when the sandbox command itself is
+  `opencode pair ...`.
 
 ### 12.6 Auth, CORS, transport
 
@@ -819,7 +834,8 @@ delete it.
 - `opentunnel/*/tunnel.json` and `pending.json` are read with `O_NOFOLLOW` at
   every component; a sandbox-planted symlink must not make the host read
   arbitrary files.
-- The extracted `remote.route` is validated against the identity hostname.
+- The extracted `remote.route` is validated as a route label and against the
+  launcher-owned label when one was injected.
 - The sandbox can replace the tunnel key/route, changing the next run's
   identity (DoS/impersonation within the sandbox trust domain). Validate the
   route shape; do not treat the tunnel dir as host-trusted.
@@ -1032,9 +1048,9 @@ YAML:
 These need a real runtime check before or during implementation:
 
 1. **Real `pair --remote` across two runs**: confirm the persisted
-   `opentunnel/` identity + `remote.route` yields the same hostname and the
-   tunnel re-establishes. This is network-dependent; use a controlled test or
-   a manual run.
+   `opentunnel/` identity + stable `remote.route` label yields the same public
+   URL (`<route>.<tunnel-hostname>`) and the tunnel re-establishes. This is
+   network-dependent; use a controlled test or a manual run.
 2. **Real `pair --url` through the relay**: confirm the one-time link works
    with the LAN URL and the client can connect.
 3. **Proxy inheritance**: confirm the background service uses
@@ -1092,5 +1108,7 @@ These need a real runtime check before or during implementation:
 - Service config fields: `disabled`, `remote` (`{route}`), `remoteAccepted`,
   `hostname`, `port`, `password`, `cors` (array), `env` (record).
 - Pair semantics: `--url` accepts an HTTP(S) URL/host; `--remote` waits for a
-  server URL whose hostname equals `remote.route`; `remote` implies consent.
+  server URL whose hostname equals `<remote.route>.<tunnel-hostname>`; `remote`
+  implies consent. `POST /api/pair` returns `{code, expires_in}` and links are
+  `<url>/auth/connect/<code>`.
 - Default server bind: `127.0.0.1`.

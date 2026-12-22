@@ -21,17 +21,18 @@ No CI, Makefile, or packaging files. Keep it that way unless asked; keep `README
 
 ## Tests
 Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
-`README.md` → Testing. Baseline: 308 tests, 23 skipped (all E2E), ~18s. Keep green.
+`README.md` → Testing. Baseline: 315 tests, 23 E2E skipped (24 when run as root), ~23s. Keep green.
 
 ## Architecture map (by region, line refs drift; re-grep names)
 - Constants / env schema: top block (`DEFAULT_ALLOW_HOSTS`, `BLOCKED_NETWORKS`, `ENV_PASSTHROUGH`, `RESERVED_ENV`, `KEY_PATTERN`, `SENSITIVE_ENV_PATTERN`); env is parsed in `main()`.
 - Seccomp: `BpfAssembler`, `build_seccomp_filter`, `open_seccomp_filter` — hand-built BPF filter written to a fd passed to `bwrap --seccomp`.
 - Allowlist matching: `split_patterns`, `matches_host`, `is_public_ip` (blocks `BLOCKED_NETWORKS` even on allowlisted hosts).
 - `SandboxProxy` — asyncio HTTPS/`CONNECT` proxy on host loopback, single unauthenticated listener, allowlist + `MAX_TUNNELS` + `TUNNEL_IDLE_TIMEOUT` (0 disables). Runs in a daemon thread; `start()`/`stop()`.
-- Network backends: `select_net_backend`, `build_pasta_command`, `build_slirp_command`, `run_bwrap_proxy`, `_start_pasta`, `_start_slirp`, plus slirp nft egress filter (`build_slirp_egress_rules`, `install_slirp_egress_filter`).
+- `PairingHelper` — host-side daemon thread that polls the loopback-published opencode server (`GET /api/info`, `POST /api/pair` with the sandbox password), prints one one-time link, and writes it to `SANDBOX_ROOT/pair/<key>.json` plus a Unicode half-block QR code (`qr_matrix`/`render_qr_text`, stdlib-only byte-mode ECC-M encoder) to `pair/<key>-qr.txt`; `public_server_urls` filters remote tunnel URLs.
+- Network backends: `select_net_backend`, `build_pasta_command`, `build_slirp_command`, `run_bwrap_proxy`, `_start_pasta`, `_start_slirp`, plus slirp nft egress filter (`build_slirp_egress_rules`, `install_slirp_egress_filter`). Pasta `-t 127.0.0.1/<publish>:<sandbox>` (`--host-lo-to-ns-lo`) is used for LAN and remote_pair auto-pairing.
 - Config/remote-pair machinery: `prepare_writable_config_dir`, `setup_remote_pair_config`, `copy_config_tree`, `write_sandbox_service_config`, `write_sdk_shim`; YAML config: `parse_sandbox_yaml`, `read_sandbox_config_file`, `load_sandbox_config`, `load_sandbox_config_parts`, `apply_sandbox_config` (both files accept all keys; the project file is bound read-only into the sandbox).
-- Persistent identity (default-deny: only when `remote_pair` or `lan` is enabled): `selected_identity_scope`, `identity_dir_path`, `acquire_identity_lock`, `load_identity_state`/`write_identity_state`, `reset_identity`, `derive_remote_route` (tunnel hostname is authoritative), `extract_remote_identity`, `claim_config_port`. Store is `SANDBOX_ROOT/identity/` with a `project-<key>/` or `shared/` child; only `opentunnel/` is bound into the sandbox.
-- LAN surface: `parse_lan_spec`, `parse_lan_cors`, `discover_lan_ip`/`resolve_lan_address`, `LanRelay` (host LAN address -> pasta-published `127.0.0.1:<publish>`), `print_lan_pairing`; `build_pasta_command` adds `-t 127.0.0.1/<publish>:<lan_port>` + `--host-lo-to-ns-lo` only for LAN, keeping `--splice-only`.
+- Persistent identity (default-deny: only when `remote_pair` or `lan` is enabled): `selected_identity_scope`, `identity_dir_path`, `acquire_identity_lock`, `load_identity_state`/`write_identity_state`, `reset_identity`, `derive_tunnel_hostname`, `valid_route_label`/`new_remote_route_label` (stable `remote.route` label), `extract_remote_identity`, `claim_config_port`. Store is `SANDBOX_ROOT/identity/` with a `project-<key>/` or `shared/` child; only `opentunnel/` is bound into the sandbox.
+- LAN surface: `parse_lan_spec`, `parse_lan_cors`, `discover_lan_ip`/`resolve_lan_address`, `LanRelay` (host LAN address -> pasta-published `127.0.0.1:<publish>`), `print_lan_pairing`; `build_pasta_command` adds `-t 127.0.0.1/<publish>:<sandbox_port>` + `--host-lo-to-ns-lo` for LAN and remote_pair auto-pairing, keeping `--splice-only`.
 - Process/status helpers: `run_bwrap`, `wait_bwrap_supervised`, `read_status_line`, `terminate_process`, `log_tail`.
 - Cleanup: `sweep_stale_files`, `sweep_stale_dirs`, `rotate_proxy_log`, `pid_is_alive`, `trailing_pid`.
 - `main()` — assembles the bwrap argv (binds, clearenv, net args, seccomp, status fd), starts the proxy (and LAN relay), dispatches to `run_bwrap` (offline/host) or `run_bwrap_proxy` (proxy). Everything host-side lives in `finally`; the identity lock is released last.

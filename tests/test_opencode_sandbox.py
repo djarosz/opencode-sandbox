@@ -24,6 +24,8 @@ success" once the fix lands).
 from __future__ import annotations
 
 import asyncio
+import base64
+import http.server
 import importlib.machinery
 import importlib.util
 import hashlib
@@ -273,6 +275,7 @@ class ProjectKeyTest(unittest.TestCase):
             "",
             "identity",
             "proxy",
+            "pair",
         ):
             with self.subTest(key=key):
                 with mock.patch.dict(
@@ -2084,6 +2087,10 @@ import sys
 import time
 
 args = sys.argv[1:]
+argv_out = os.environ.get("PASTA_ARGV_OUT")
+if argv_out:
+    with open(argv_out, "w", encoding="utf-8") as out:
+        out.write("\\n".join(args) + "\\n")
 pidfile = args[args.index("--pid") + 1]
 with open(pidfile, "w", encoding="utf-8") as out:
     out.write(str(os.getpid()))
@@ -2358,6 +2365,40 @@ class BwrapArgvTest(unittest.TestCase):
             self.bind_pairs(args, "--ro-bind-try"),
         )
         self.assertNotIn("--unshare-user", args)
+
+    def test_remote_pair_proxy_publishes_loopback_port(self) -> None:
+        pasta_stub = self.bin / "pasta"
+        pasta_stub.write_text(PASTA_STUB, encoding="utf-8")
+        pasta_stub.chmod(0o755)
+        bwrap_stub = self.bin / "bwrap"
+        bwrap_stub.write_text(BWRAP_STATUS_STUB, encoding="utf-8")
+        bwrap_stub.chmod(0o755)
+        pasta_argv = self.root / "pasta-argv.txt"
+        result = self.run_script(
+            {
+                "OPENCODE_SANDBOX_NET": "proxy",
+                "OPENCODE_SANDBOX_NET_BACKEND": "pasta",
+                "OPENCODE_SANDBOX_REMOTE_PAIR": "1",
+                "OPENCODE_SANDBOX_KEY": "remote-pub",
+                "OPENCODE_SANDBOX_ALLOW_HOSTS": "openrouter.ai",
+                "PASTA_ARGV_OUT": str(pasta_argv),
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = pasta_argv.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--host-lo-to-ns-lo", args)
+        publish = args[args.index("-t") + 1]
+        self.assertRegex(publish, r"^127\.0\.0\.1/\d+:\d+$")
+        self.assertIn(
+            f"Pairing link file: "
+            f"{self.home}/.local/state/opencode-sandbox/pair/remote-pub.json",
+            result.stderr,
+        )
+        self.assertIn(
+            f"Pairing QR file: "
+            f"{self.home}/.local/state/opencode-sandbox/pair/remote-pub-qr.txt",
+            result.stderr,
+        )
 
     def test_extra_env_is_forwarded_only_when_requested(self) -> None:
         self.assertEqual(
@@ -3007,7 +3048,7 @@ class CliBehaviourTest(unittest.TestCase):
         self.assertFalse((self.home / ".local/escaped").exists())
 
     def test_key_cannot_collide_with_launcher_directories(self) -> None:
-        for key in ("identity", "proxy"):
+        for key in ("identity", "proxy", "pair"):
             with self.subTest(key=key):
                 result = self.run_script(
                     env={
@@ -3238,9 +3279,17 @@ class LanRunWiringTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"LAN: http://127.0.0.1:{port}", result.stderr)
-        self.assertIn(
-            f"opencode pair --url http://127.0.0.1:{port}", result.stderr
+        pair_file = (
+            self.home
+            / ".local/state/opencode-sandbox/pair/lan-key.json"
         )
+        self.assertIn(f"Pairing link file: {pair_file}", result.stderr)
+        self.assertIn(
+            f"Pairing QR file: {pair_file.with_name('lan-key-qr.txt')}",
+            result.stderr,
+        )
+        self.assertNotIn("opencode pair --url", result.stderr)
+        self.assertEqual(pair_file.parent.stat().st_mode & 0o777, 0o700)
         data = json.loads(self.service_out.read_text(encoding="utf-8"))
         self.assertEqual(data["port"], port)
         self.assertEqual(data["cors"], ["http://192.168.1.50:3000"])
@@ -3502,7 +3551,7 @@ class IdentityStoreTest(unittest.TestCase):
         path = self.root / "service.json"
         state = {
             "password": "a" * 64,
-            "remote": {"route": "abc.opentunnel.xyz"},
+            "remote": {"route": "abc123"},
             "remoteAccepted": True,
         }
         sandbox.write_identity_state(path, state)
@@ -3697,7 +3746,7 @@ class RemoteRouteTest(unittest.TestCase):
     def test_tunnel_json_and_pending_fallback(self) -> None:
         self.profile("default", "abc.opentunnel.xyz")
         self.assertEqual(
-            sandbox.derive_remote_route(self.root, None), "abc.opentunnel.xyz"
+            sandbox.derive_tunnel_hostname(self.root), "abc.opentunnel.xyz"
         )
         pending_root = self.root / "pending-root"
         pending = pending_root / "profile"
@@ -3706,29 +3755,28 @@ class RemoteRouteTest(unittest.TestCase):
             json.dumps({"hostname": "def.opentunnel.xyz"}), encoding="utf-8"
         )
         self.assertEqual(
-            sandbox.derive_remote_route(pending_root, None), "def.opentunnel.xyz"
+            sandbox.derive_tunnel_hostname(pending_root), "def.opentunnel.xyz"
         )
 
-    def test_persisted_route_prefers_matching_profile(self) -> None:
+    def test_default_profile_is_preferred(self) -> None:
         self.profile("aaa", "aaa.opentunnel.xyz")
         self.profile("default", "bbb.opentunnel.xyz")
         self.assertEqual(
-            sandbox.derive_remote_route(self.root, "aaa.opentunnel.xyz"),
-            "aaa.opentunnel.xyz",
+            sandbox.derive_tunnel_hostname(self.root), "bbb.opentunnel.xyz"
         )
 
     def test_missing_identity_returns_none(self) -> None:
-        self.assertIsNone(sandbox.derive_remote_route(self.root, "x.opentunnel.xyz"))
+        self.assertIsNone(sandbox.derive_tunnel_hostname(self.root))
 
     def test_symlinked_profile_is_ignored(self) -> None:
         (self.root / "default").symlink_to(self.root / "outside")
-        self.assertIsNone(sandbox.derive_remote_route(self.root, None))
+        self.assertIsNone(sandbox.derive_tunnel_hostname(self.root))
 
     def test_non_utf8_tunnel_json_is_ignored(self) -> None:
         profile = self.root / "default"
         profile.mkdir()
         (profile / "tunnel.json").write_bytes(b"\xff\xfe")
-        self.assertIsNone(sandbox.derive_remote_route(self.root, None))
+        self.assertIsNone(sandbox.derive_tunnel_hostname(self.root))
 
     def test_oversized_tunnel_json_is_refused(self) -> None:
         profile = self.root / "default"
@@ -3736,7 +3784,7 @@ class RemoteRouteTest(unittest.TestCase):
         big = profile / "tunnel.json"
         with open(big, "wb") as handle:
             handle.truncate(sandbox.MAX_STATE_BYTES + 1)
-        self.assertIsNone(sandbox.derive_remote_route(self.root, None))
+        self.assertIsNone(sandbox.derive_tunnel_hostname(self.root))
 
     def test_deeply_nested_tunnel_json_is_ignored(self) -> None:
         profile = self.root / "default"
@@ -3744,13 +3792,13 @@ class RemoteRouteTest(unittest.TestCase):
         (profile / "tunnel.json").write_text(
             deeply_nested_json(), encoding="utf-8"
         )
-        self.assertIsNone(sandbox.derive_remote_route(self.root, None))
+        self.assertIsNone(sandbox.derive_tunnel_hostname(self.root))
 
     def test_deeply_nested_service_json_is_ignored(self) -> None:
         path = self.root / "service.json"
         path.write_text(deeply_nested_json(), encoding="utf-8")
         self.assertIsNone(
-            sandbox.extract_remote_identity(path, "abc.opentunnel.xyz")
+            sandbox.extract_remote_identity(path, "abc123")
         )
 
     def test_extract_only_remote_fields_and_matching_route(self) -> None:
@@ -3762,38 +3810,39 @@ class RemoteRouteTest(unittest.TestCase):
                     "port": 42000,
                     "hostname": "evil.example",
                     "cors": ["http://x:1"],
-                    "remote": {"route": "abc.opentunnel.xyz"},
+                    "remote": {"route": "abc123"},
                     "remoteAccepted": True,
                 }
             ),
             encoding="utf-8",
         )
         self.assertEqual(
-            sandbox.extract_remote_identity(path, "abc.opentunnel.xyz"),
-            {"remote": {"route": "abc.opentunnel.xyz"}, "remoteAccepted": True},
+            sandbox.extract_remote_identity(path, "abc123"),
+            {"remote": {"route": "abc123"}, "remoteAccepted": True},
         )
-        self.assertIsNone(
-            sandbox.extract_remote_identity(path, "other.opentunnel.xyz")
+        self.assertIsNone(sandbox.extract_remote_identity(path, "def456"))
+        # Without a launcher-owned route label, any valid label is accepted.
+        self.assertEqual(
+            sandbox.extract_remote_identity(path, None),
+            {"remote": {"route": "abc123"}, "remoteAccepted": True},
         )
-        # Without an identity-derived hostname the route is not trusted; the
-        # next run re-derives it from tunnel.json.
-        self.assertIsNone(sandbox.extract_remote_identity(path, None))
 
     def test_extract_rejects_symlink_and_bad_route(self) -> None:
         target = self.root / "target.json"
         target.write_text(
-            '{"remote": {"route": "abc.opentunnel.xyz"}}', encoding="utf-8"
+            '{"remote": {"route": "abc123"}}', encoding="utf-8"
         )
         link = self.root / "link.json"
         link.symlink_to(target)
-        self.assertIsNone(
-            sandbox.extract_remote_identity(link, "abc.opentunnel.xyz")
-        )
+        self.assertIsNone(sandbox.extract_remote_identity(link, "abc123"))
         bad = self.root / "bad.json"
         bad.write_text('{"remote": {"route": "Bad_Host"}}', encoding="utf-8")
-        self.assertIsNone(
-            sandbox.extract_remote_identity(bad, "abc.opentunnel.xyz")
+        self.assertIsNone(sandbox.extract_remote_identity(bad, "abc123"))
+        hostname = self.root / "hostname.json"
+        hostname.write_text(
+            '{"remote": {"route": "abc.opentunnel.xyz"}}', encoding="utf-8"
         )
+        self.assertIsNone(sandbox.extract_remote_identity(hostname, None))
 
 
 class PortClaimTest(unittest.TestCase):
@@ -3874,14 +3923,14 @@ class PersistentServiceConfigTest(unittest.TestCase):
             self.path,
             42000,
             password=password,
-            remote_route="abc.opentunnel.xyz",
+            remote_route="abc123",
             remote_accepted=True,
             cors=["http://192.168.1.50:3000"],
         )
         data = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual(data["password"], password)
         self.assertEqual(data["port"], 42000)
-        self.assertEqual(data["remote"], {"route": "abc.opentunnel.xyz"})
+        self.assertEqual(data["remote"], {"route": "abc123"})
         self.assertIs(data["remoteAccepted"], True)
         self.assertEqual(data["cors"], ["http://192.168.1.50:3000"])
 
@@ -3915,13 +3964,269 @@ class PastaLanArgsTest(unittest.TestCase):
             4444,
             Path("/tmp/p.pid"),
             Path("/tmp/p.log"),
-            lan_publish=5555,
-            lan_port=42000,
+            publish_port=5555,
+            publish_target_port=42000,
         )
         self.assertIn("--splice-only", cmd)
         self.assertIn("4444:127.0.0.1/4444", cmd)
         self.assertEqual(cmd[cmd.index("-t") + 1], "127.0.0.1/5555:42000")
         self.assertIn("--host-lo-to-ns-lo", cmd)
+
+
+class PairingHelperTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.password = "a" * 64
+        self.requests: list[tuple[str, str, str | None]] = []
+        self.info_batches: list[dict[str, object]] = []
+        self.pair_response: dict[str, object] = {
+            "code": "Pair_Code-1",
+            "expires_in": 300,
+        }
+        self.pair_status = 200
+        case = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def _authorized(self) -> bool:
+                expected = "Basic " + base64.b64encode(
+                    f"opencode:{case.password}".encode("utf-8")
+                ).decode("ascii")
+                return self.headers.get("Authorization") == expected
+
+            def _send(self, status: int, payload: dict[str, object]) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                case.requests.append(
+                    ("GET", self.path, self.headers.get("Authorization"))
+                )
+                if not self._authorized():
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                if self.path != "/api/info":
+                    self._send(404, {"error": "not found"})
+                    return
+                if case.info_batches:
+                    info = case.info_batches.pop(0)
+                else:
+                    info = {"urls": ["http://127.0.0.1:42000"]}
+                self._send(200, info)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                case.requests.append(
+                    ("POST", self.path, self.headers.get("Authorization"))
+                )
+                if not self._authorized():
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                if self.path != "/api/pair":
+                    self._send(404, {"error": "not found"})
+                    return
+                self._send(case.pair_status, case.pair_response)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, daemon=True
+        )
+        self.thread.start()
+
+        def cleanup() -> None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join(timeout=2)
+
+        self.addCleanup(cleanup)
+
+    def start_helper(self, **kwargs: object) -> tuple[sandbox.PairingHelper, io.StringIO]:
+        state_path = self.root / "pair" / "key.json"
+        stderr = io.StringIO()
+        helper = sandbox.PairingHelper(
+            "127.0.0.1",
+            self.port,
+            self.password,
+            state_path,
+            **kwargs,
+        )
+        return helper, stderr
+
+    def test_lan_writes_state_prints_links_and_authenticates(self) -> None:
+        helper, stderr = self.start_helper(
+            mode="lan",
+            lan_urls=["http://192.168.1.10:42221", "http://10.0.0.5:42221"],
+        )
+        with redirect_stderr(stderr):
+            helper.start()
+            self.assertTrue(helper.wait(5), "pairing helper did not finish")
+            helper.stop()
+        state_path = self.root / "pair" / "key.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["mode"], "lan")
+        self.assertEqual(
+            state["links"],
+            [
+                "http://192.168.1.10:42221/auth/connect/Pair_Code-1",
+                "http://10.0.0.5:42221/auth/connect/Pair_Code-1",
+            ],
+        )
+        self.assertEqual(state["expires_at"] - state["created_at"], 300)
+        self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(state_path.parent.stat().st_mode & 0o777, 0o700)
+        qr_path = state_path.with_name("key-qr.txt")
+        qr_text = qr_path.read_text(encoding="utf-8")
+        self.assertEqual(qr_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(
+            qr_text,
+            sandbox.render_qr_text(
+                sandbox.build_pairing_qr_payload(
+                    "Pair_Code-1",
+                    [
+                        "http://192.168.1.10:42221",
+                        "http://10.0.0.5:42221",
+                    ],
+                )
+            ),
+        )
+        self.assertIn("█", qr_text)
+        self.assertTrue(qr_text.endswith("\n"))
+        output = stderr.getvalue()
+        self.assertIn(
+            "Pairing link: http://192.168.1.10:42221/auth/connect/Pair_Code-1",
+            output,
+        )
+        self.assertIn(
+            "Pairing link: http://10.0.0.5:42221/auth/connect/Pair_Code-1",
+            output,
+        )
+        self.assertNotIn(self.password, output)
+        self.assertNotIn(self.password, state_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [(method, path) for method, path, _ in self.requests],
+            [("GET", "/api/info"), ("POST", "/api/pair")],
+        )
+        expected_auth = "Basic " + base64.b64encode(
+            f"opencode:{self.password}".encode("utf-8")
+        ).decode("ascii")
+        for _method, _path, auth in self.requests:
+            self.assertEqual(auth, expected_auth)
+
+    def test_remote_waits_for_a_public_url(self) -> None:
+        self.info_batches = [
+            {"urls": ["http://127.0.0.1:42000", "http://localhost:42000"]},
+            {"urls": []},
+            {"urls": ["https://route1.tunnel.example/"]},
+        ]
+        helper, stderr = self.start_helper(mode="remote")
+        with redirect_stderr(stderr):
+            helper.start()
+            self.assertTrue(helper.wait(5), "pairing helper did not finish")
+            helper.stop()
+        get_requests = [
+            request for request in self.requests if request[0] == "GET"
+        ]
+        self.assertGreaterEqual(len(get_requests), 3)
+        self.assertEqual(
+            [request[0] for request in self.requests[-2:]],
+            ["GET", "POST"],
+        )
+        state = json.loads(
+            (self.root / "pair" / "key.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(state["mode"], "remote")
+        self.assertEqual(
+            state["links"],
+            ["https://route1.tunnel.example/auth/connect/Pair_Code-1"],
+        )
+        qr_text = (self.root / "pair" / "key-qr.txt").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(
+            qr_text,
+            sandbox.render_qr_text(
+                sandbox.build_pairing_qr_payload(
+                    "Pair_Code-1", ["https://route1.tunnel.example"]
+                )
+            ),
+        )
+        self.assertIn(
+            "Pairing link: https://route1.tunnel.example/auth/connect/Pair_Code-1",
+            stderr.getvalue(),
+        )
+
+    def test_stop_before_ready_leaves_no_state(self) -> None:
+        helper, stderr = self.start_helper(
+            mode="lan", lan_urls=["http://192.168.1.10:42221"]
+        )
+        self.pair_status = 503
+        with redirect_stderr(stderr):
+            helper.start()
+            time.sleep(0.1)
+            helper.stop()
+        self.assertFalse((self.root / "pair" / "key.json").exists())
+
+    def test_qr_encoder_renders_standard_matrix(self) -> None:
+        matrix = sandbox.qr_matrix("HELLO WORLD")
+        self.assertEqual(len(matrix), 21)
+        bits = "".join(
+            "1" if cell else "0" for row in matrix for cell in row
+        )
+        self.assertEqual(
+            hashlib.sha256(bits.encode("ascii")).hexdigest(),
+            "f516d851861750f4deffb7514598d7058ab57a40b130409930189536174c89aa",
+        )
+        rendered = sandbox.render_qr_text("HELLO WORLD")
+        lines = rendered.splitlines()
+        self.assertEqual(len(lines), 15)
+        self.assertEqual(len(lines[0]), 29)
+        self.assertTrue(lines[0].strip() == "")
+        self.assertEqual(
+            sandbox.build_pairing_qr_payload(
+                "abc", ["http://192.168.1.2:42221"]
+            ),
+            '{"code":"abc","urls":["http://192.168.1.2:42221"]}',
+        )
+
+    def test_public_url_helpers(self) -> None:
+        self.assertEqual(
+            sandbox.public_server_urls(
+                {
+                    "urls": [
+                        "http://127.0.0.1:42000",
+                        "http://localhost:42000",
+                        "http://[::1]:42000",
+                        "https://user:pass@example.com",
+                        "ftp://example.com",
+                        "not a url",
+                        "https://route.example.com/",
+                        "https://route.example.com",
+                    ]
+                }
+            ),
+            ["https://route.example.com"],
+        )
+        self.assertEqual(
+            sandbox.build_pairing_links(
+                ["http://192.168.1.10:42221/", "http://x:1"],
+                "abc",
+            ),
+            [
+                "http://192.168.1.10:42221/auth/connect/abc",
+                "http://x:1/auth/connect/abc",
+            ],
+        )
 
 
 class LanRelayTest(unittest.TestCase):
@@ -4179,6 +4484,9 @@ class PersistentRunTest(unittest.TestCase):
         self.assertFalse(
             (self.home / ".local/state/opencode-sandbox/identity").exists()
         )
+        self.assertFalse(
+            (self.home / ".local/state/opencode-sandbox/pair").exists()
+        )
         self.assertFalse((self.project / "opencode-sandbox.yaml").exists())
 
     def test_identity_alone_is_inert(self) -> None:
@@ -4200,7 +4508,7 @@ class PersistentRunTest(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         data1 = self.read_service()
         self.assertRegex(data1["password"], r"^[0-9a-f]{64}$")
-        self.assertNotIn("remote", data1)
+        self.assertRegex(data1["remote"]["route"], r"^[0-9a-f]{16}$")
         config = self.project / "opencode-sandbox.yaml"
         self.assertIn(f"port: {data1['port']}", config.read_text(encoding="utf-8"))
         state = self.identity_state("persist")
@@ -4229,17 +4537,47 @@ class PersistentRunTest(unittest.TestCase):
         (tunnel / "tunnel.json").write_text(
             json.dumps({"hostname": "abc.opentunnel.xyz"}), encoding="utf-8"
         )
-        result = self.run_script(
-            {"OPENCODE_SANDBOX_KEY": "route", "OPENCODE_SANDBOX_REMOTE_PAIR": "1"}
-        )
+        env = {
+            "OPENCODE_SANDBOX_KEY": "route",
+            "OPENCODE_SANDBOX_REMOTE_PAIR": "1",
+        }
+        result = self.run_script(env)
         self.assertEqual(result.returncode, 0, result.stderr)
         data = self.read_service()
-        self.assertEqual(data["remote"], {"route": "abc.opentunnel.xyz"})
+        route = data["remote"]["route"]
+        self.assertRegex(route, r"^[0-9a-f]{16}$")
+        self.assertNotEqual(route, "abc.opentunnel.xyz")
         self.assertIs(data["remoteAccepted"], True)
-        self.assertEqual(
-            self.identity_state("route")["remote"],
-            {"route": "abc.opentunnel.xyz"},
+        self.assertEqual(self.identity_state("route")["remote"], {"route": route})
+        # The same route label is reused on the next run.
+        self.assertEqual(self.run_script(env).returncode, 0)
+        self.assertEqual(self.read_service()["remote"], {"route": route})
+
+    def test_legacy_hostname_route_is_replaced(self) -> None:
+        identity = (
+            self.home / ".local/state/opencode-sandbox/identity/project-legacy"
         )
+        tunnel = identity / "opentunnel/default"
+        tunnel.mkdir(parents=True)
+        (tunnel / "tunnel.json").write_text(
+            json.dumps({"hostname": "abc.opentunnel.xyz"}), encoding="utf-8"
+        )
+        sandbox.write_identity_state(
+            identity / "service.json",
+            {
+                "password": "a" * 64,
+                "remote": {"route": "abc.opentunnel.xyz"},
+                "remoteAccepted": True,
+            },
+        )
+        result = self.run_script(
+            {"OPENCODE_SANDBOX_KEY": "legacy", "OPENCODE_SANDBOX_REMOTE_PAIR": "1"}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("replacing legacy remote route", result.stderr)
+        route = self.read_service()["remote"]["route"]
+        self.assertRegex(route, r"^[0-9a-f]{16}$")
+        self.assertEqual(self.identity_state("legacy")["remote"], {"route": route})
 
     def test_identity_reset_rotates_password(self) -> None:
         env = {"OPENCODE_SANDBOX_KEY": "resetkey", "OPENCODE_SANDBOX_REMOTE_PAIR": "1"}

@@ -54,7 +54,7 @@ allow_hosts:
 
 # Per-project state directory key.
 # Values: string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63} (single path
-# component; no separators or ".."; `identity` and `proxy` are reserved).
+# component; no separators or ".."; `identity`, `proxy` and `pair` are reserved).
 # Default: first 16 hex chars of sha256(project directory path).
 # Env override: OPENCODE_SANDBOX_KEY
 key: my-project-key
@@ -64,9 +64,10 @@ key: my-project-key
 # Env override: OPENCODE_SANDBOX_PORT
 port: 42000
 
-# Enable `opencode pair --remote` support.
+# Enable OpenTunnel remote pairing and automatic one-time pairing links.
 # Values: true | false. true gives the sandbox a writable copy of the opencode
-# config tree and adds remote-pair hosts to the proxy allowlist; this exposes
+# config tree, adds remote-pair hosts to the proxy allowlist, injects a stable
+# remote route label and prints/writes one pairing link host-side; this exposes
 # the sandbox server to the internet. Default: false.
 # Env override: OPENCODE_SANDBOX_REMOTE_PAIR (truthy: 1, true, yes, on)
 remote_pair: false
@@ -104,7 +105,8 @@ identity: project
 # LAN access (mutually exclusive with remote_pair). Requires net: proxy and the
 # pasta backend. Values: off | auto | auto:<port> | <ipv4>[:port] |
 # 0.0.0.0[:port]. `auto` binds the discovered private IPv4 and is not written
-# back. Default: off.
+# back. The launcher prints/writes one automatic pairing link host-side.
+# Default: off.
 # Env override: OPENCODE_SANDBOX_LAN
 lan: off
 

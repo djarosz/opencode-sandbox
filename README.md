@@ -71,22 +71,38 @@ OPENCODE_SANDBOX_ALLOW_HOSTS="api.example.com *.example.com" \
 
 ### Remote pairing
 
-Let `opencode pair --remote` work from inside the sandbox (adds a writable copy
-of `~/.config/opencode` and the relay hosts to the allowlist):
+Expose the sandbox server through OpenTunnel (adds a writable copy of
+`~/.config/opencode` and the relay hosts to the allowlist):
 
 ```sh
+OPENCODE_SANDBOX_REMOTE_PAIR=1 opencode-sandbox
 OPENCODE_SANDBOX_REMOTE_PAIR=1 opencode-sandbox pair --remote
 ```
 
 > This exposes the sandbox's own server to the internet and lets the sandbox
 > modify a copy of your config tree. Off by default.
 
+When enabled, the launcher injects a stable remote route label into the
+sandbox `service.json`, so the server establishes the tunnel without a separate
+`pair` command. It prints one one-time pairing link when the tunnel URL is
+advertised and writes it to
+`~/.local/state/opencode-sandbox/pair/<project-key>.json`. A terminal-scannable
+QR code of opencode's pairing payload is written to
+`~/.local/state/opencode-sandbox/pair/<project-key>-qr.txt`. The sandbox server
+is also published on host loopback (password-protected) so the launcher can
+create those files; with `slirp4netns` or `offline` mode auto-pairing is
+unavailable.
+
 By default (`identity: project`) the sandbox password, the OpenTunnel identity
-and the tunnel route persist across runs, so a paired client reconnects without
+and the route label persist across runs, so a paired client reconnects without
 re-pairing. A second concurrent run of the same project fails fast; use
 `OPENCODE_SANDBOX_KEY=<other>` for an independent identity or
 `OPENCODE_SANDBOX_IDENTITY=off` for a non-persistent session.
 `OPENCODE_SANDBOX_IDENTITY_RESET=1` rotates the password and tunnel identity.
+
+Pairing links are single-use and expire (typically after five minutes). The
+pairing state file is mode `0600` and contains only the links and timestamps,
+never the password.
 
 ### LAN access
 
@@ -100,11 +116,15 @@ OPENCODE_SANDBOX_LAN=192.168.1.10:42000 \
   opencode-sandbox run "..."
 ```
 
-The launcher prints the stable `LAN: http://<ip>:<port>` URL and the matching
-`opencode pair --url ...` command to run inside the sandbox. LAN traffic is
-plain HTTP protected only by the sandbox password (sniffable on the network);
-the relay only forwards to the sandbox port and does not widen egress.
-`lan: auto` is dynamic and never written back to YAML.
+The launcher prints the stable `LAN: http://<ip>:<port>` URL. Once the sandbox
+server is ready it creates one one-time pairing link host-side
+(`http://<ip>:<port>/auth/connect/<code>`), prints it once on stderr, and
+writes it to `~/.local/state/opencode-sandbox/pair/<project-key>.json`, plus
+a terminal-scannable QR code to `pair/<project-key>-qr.txt`; no in-sandbox
+`opencode pair` invocation is needed. LAN traffic is plain HTTP
+protected only by the sandbox password (sniffable on the network); the relay
+only forwards to the sandbox port and does not widen egress. `lan: auto` is
+dynamic and never written back to YAML.
 
 ## Configuration
 
@@ -113,9 +133,9 @@ the relay only forwards to the sandbox port and does not widen egress.
 | `OPENCODE_SANDBOX_NET` | `proxy` | Network mode: `proxy`, `offline`, or `host`. |
 | `OPENCODE_SANDBOX_NET_BACKEND` | `auto` | Userspace helper for `proxy` mode: `auto` (require pasta, fail closed), `pasta`, or `slirp4netns` (weaker, opt-in). |
 | `OPENCODE_SANDBOX_ALLOW_HOSTS` | provider list | Space/comma-separated host allowlist; exact hosts and `*.domain`. Empty is a fatal error in `proxy` mode. |
-| `OPENCODE_SANDBOX_KEY` | hash of project path | Override the per-project state key. Must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` and must not be the reserved names `identity` or `proxy`. |
+| `OPENCODE_SANDBOX_KEY` | hash of project path | Override the per-project state key. Must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` and must not be the reserved names `identity`, `proxy` or `pair`. |
 | `OPENCODE_SANDBOX_PORT` | random 42000–49999 | In-sandbox opencode server port (1–65535). With a persistent identity it is claimed on first use and written back to the config file. |
-| `OPENCODE_SANDBOX_REMOTE_PAIR` | off | `1`/`true`/`yes`/`on` enables `opencode pair --remote` support. |
+| `OPENCODE_SANDBOX_REMOTE_PAIR` | off | `1`/`true`/`yes`/`on` enables OpenTunnel remote pairing and auto-pairing links. |
 | `OPENCODE_SANDBOX_IDENTITY` | `project` | Persistence scope: `project`, `shared`, or `off`. Inert unless remote pairing or LAN is enabled. |
 | `OPENCODE_SANDBOX_LAN` | `off` | LAN access: `off`, `auto`, `auto:<port>`, `<ipv4>[:port]`, or `0.0.0.0[:port]`. Requires `proxy` + pasta; mutually exclusive with remote pairing. |
 | `OPENCODE_SANDBOX_LAN_CORS` | _(none)_ | Space/comma-separated HTTP(S) origins allowed for LAN browser clients. |
@@ -208,6 +228,10 @@ confidentiality boundary:
   sniffable by anyone on the same network, and `0.0.0.0` exposes on every
   interface. The relay forwards only to the fixed sandbox port, so it does not
   widen egress. Prefer `lan: auto` or an explicit LAN address.
+- Remote pairing publishes the sandbox server on host loopback (still behind
+  the sandbox password) so the launcher can request a pairing code. One-time
+  pairing links live in `~/.local/state/opencode-sandbox/pair/<key>.json` and
+  `pair/<key>-qr.txt` (`0600`, outside the sandbox binds) until they expire.
 
 The correct default is **fail closed**: if the required network helper is
 missing, the launcher reports a startup failure rather than silently weakening
