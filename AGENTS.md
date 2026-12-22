@@ -8,7 +8,7 @@ here. Invariants when editing: the `opencode-sandbox` script is the whole produc
 stdlib-only Python 3.10+, single file, no build step or packaging.
 
 ## Layout
-- `opencode-sandbox` — the whole launcher (~3800 lines, executable, extensions-less module).
+- `opencode-sandbox` — the whole launcher (~3850 lines, executable, extensions-less module).
 - `opencode-sandbox-sample.yaml` — full example config; keep in sync when supported parameters change (pinned by a test).
 - `tests/test_opencode_sandbox.py` — the only test file (`unittest`).
 - `README.md` — landing page: overview, usage, env table, security model.
@@ -17,7 +17,7 @@ No CI, Makefile, or packaging files. Keep it that way unless asked; keep `README
 
 ## Tests
 Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
-`README.md` → Testing. Baseline: 302 tests, 21 skipped (all E2E), ~17s. Keep green.
+`README.md` → Testing. Baseline: 304 tests, 21 skipped (all E2E), ~18s. Keep green.
 
 ## Architecture map (by region, line refs drift; re-grep names)
 - Constants / env schema: top block (`DEFAULT_ALLOW_HOSTS`, `BLOCKED_NETWORKS`, `ENV_PASSTHROUGH`, `RESERVED_ENV`, `KEY_PATTERN`, `SENSITIVE_ENV_PATTERN`); env is parsed in `main()`.
