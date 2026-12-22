@@ -4,15 +4,15 @@
 Environment variables:
   HOME
       Home directory used to locate config, data, cache and state paths.
-  OPENCODE_SANDBOX_NET
+  OPENCODE_SANDBOX_NETWORK_MODE
       Network isolation mode:
         proxy   - the sandbox gets no direct external network; a userspace
                   network helper connects it to a host-side CONNECT proxy
                   with a host allowlist (default). The helper's isolation
-                  limits differ (see OPENCODE_SANDBOX_NET_BACKEND)
+                  limits differ (see OPENCODE_SANDBOX_NETWORK_BACKEND)
         offline - no network in the sandbox and no proxy (loopback only)
         host    - legacy behavior, shared network with the host
-  OPENCODE_SANDBOX_NET_BACKEND
+  OPENCODE_SANDBOX_NETWORK_BACKEND
       Userspace network helper for proxy mode:
         auto         - require pasta, fail closed if it is missing (default)
         pasta        - require pasta (passt package)
@@ -23,65 +23,65 @@ Environment variables:
       egress is limited to the proxy. slirp4netns is a weaker, opt-in fallback:
       it NATs the sandbox onto the host, so the sandbox reaches the host
       loopback (127.0.0.1) at 10.0.2.2 and, through NAT, the public internet,
-      neither of which OPENCODE_SANDBOX_ALLOW_HOSTS constrains. When slirp4netns
+      neither of which OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS constrains. When slirp4netns
       is selected and nft and nsenter are installed, the launcher installs an
       nftables output filter in the sandbox netns that permits only the proxy
       port (the workload cannot remove it). Without nft/nsenter the fallback
       runs unfiltered.
-  OPENCODE_SANDBOX_KEY
+  OPENCODE_SANDBOX_PROJECT_KEY
       Override the per-project key used for the sandbox state directory.
       Default: first 16 hex chars of sha256(project directory path).
       Must match [A-Za-z0-9][A-Za-z0-9._-]{0,63} and must not be `identity`,
       `proxy` or `pair` (reserved launcher-owned entries under the sandbox root);
       the key
       becomes a single path component under ~/.local/state/opencode-sandbox.
-  OPENCODE_SANDBOX_PORT
+  OPENCODE_SANDBOX_NETWORK_PORT
       Port for the in-sandbox opencode server.
       Default: random free port in range 42000-49999.
-  OPENCODE_SANDBOX_ALLOW_HOSTS
+  OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS
       Space- or comma-separated host allowlist for the proxy in proxy mode.
       Supports exact hosts and wildcard subdomains ("*.example.com").
       Default: DEFAULT_ALLOW_HOSTS (OpenRouter, models.dev, Ollama Cloud,
       OpenCode models, and OpenCode web search providers).
-  OPENCODE_SANDBOX_REMOTE_PAIR
+  OPENCODE_SANDBOX_PAIRING_REMOTE
       Set to "1", "true", "yes" or "on" to expose the sandbox server through
       OpenTunnel (and let `opencode pair --remote` work inside the sandbox).
       It gives the sandbox a writable copy of CONFIG_DIR (so service.json can
       be persisted), adds REMOTE_PAIR_ALLOW_HOSTS to the proxy allowlist,
       injects a stable remote route label so the server establishes the tunnel,
-      and (unless OPENCODE_SANDBOX_IDENTITY=off) persists the sandbox password,
+      and (unless OPENCODE_SANDBOX_PROJECT_IDENTITY=off) persists the sandbox password,
       tunnel identity and route label across runs so paired clients reconnect.
       The launcher prints one one-time pairing link host-side when the tunnel
       URL is ready and writes it to the pairing state file (see below).
       Default off; this exposes the sandbox's own server to the internet and
       lets the sandbox modify a copy of your config tree.
-  OPENCODE_SANDBOX_IDENTITY
+  OPENCODE_SANDBOX_PROJECT_IDENTITY
       Persistence scope for remote/LAN reconnection: project (default; one
       identity per project sandbox key), shared (one identity for all projects,
       one active run at a time) or off (no persistence; random per-run
       password/port). It is a scope selector, not an enablement: without
-      remote_pair or lan it is inert. The identity store lives in
+      pairing.remote or pairing.lan it is inert. The identity store lives in
       ~/.local/state/opencode-sandbox/identity/ and is never bound into the
       sandbox; only the OpenTunnel keys are exposed there.
-  OPENCODE_SANDBOX_LAN
+  OPENCODE_SANDBOX_PAIRING_LAN
       Serve the sandbox server on the LAN through a host relay: off (default),
       auto, auto:<port>, <ipv4>, <ipv4>:<port> or 0.0.0.0[:<port>]. Requires
-      OPENCODE_SANDBOX_NET=proxy and the pasta backend, and is mutually
-      exclusive with remote_pair. `auto` binds the discovered private IPv4 and
+      OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta backend, and is mutually
+      exclusive with pairing.remote. `auto` binds the discovered private IPv4 and
       is never written back to YAML. The launcher prints one one-time pairing
       link host-side when the server is ready and writes it plus a QR code to
       the pairing state files (see below). Traffic is plain HTTP protected only by the
       sandbox password; prefer `auto` or an explicit LAN address.
-  OPENCODE_SANDBOX_LAN_CORS
+  OPENCODE_SANDBOX_PAIRING_LAN_CORS
       Space- or comma-separated http(s) origins allowed for browser clients on
       the LAN (written as the service config `cors` array). Empty by default.
-  OPENCODE_SANDBOX_IDENTITY_RESET
+  OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET
       Set to "1" to remove the selected scope's persisted password and
       OpenTunnel identity (forcing a new password/route on the next run) while
       keeping the held lock. Environment-only; not a YAML key.
-  OPENCODE_SANDBOX_SECCOMP
+  OPENCODE_SANDBOX_RUNTIME_SECCOMP
       Set to "0" to disable the extra seccomp filter (enabled by default).
-  OPENCODE_SANDBOX_TTY
+  OPENCODE_SANDBOX_RUNTIME_TTY
       Terminal attachment mode:
         isolated - run the sandboxed command in its own terminal session
                    (bwrap --new-session). The kernel blocks TIOCSTI keystroke
@@ -91,9 +91,9 @@ Environment variables:
         shared   - keep the sandbox in the terminal's session so the TUI
                    tracks window resizes. TIOCSTI is blocked by the seccomp
                    filter instead; if that filter is unavailable
-                   (OPENCODE_SANDBOX_SECCOMP=0 or an unsupported architecture)
+                   (OPENCODE_SANDBOX_RUNTIME_SECCOMP=0 or an unsupported architecture)
                    the launcher fails closed instead of weakening isolation.
-  OPENCODE_SANDBOX_PASS_ENV
+  OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV
       Space- or comma-separated extra environment variable names forwarded
       into the sandbox on top of ENV_PASSTHROUGH (e.g. "EDITOR, PAGER").
       Names must match [A-Za-z_][A-Za-z0-9_]*; HOME, PATH, SDKMAN_DIR,
@@ -102,7 +102,7 @@ Environment variables:
       to other local users: never forward API keys, tokens, passwords or
       credential pointers such as SSH_AUTH_SOCK/KUBECONFIG/NETRC
       (secret-like names are rejected). Credentials belong in auth.json.
-  OPENCODE_SANDBOX_TUNNEL_IDLE
+  OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE
       Seconds without traffic before a proxy tunnel is closed (default 1800).
       Traffic in either direction counts. Set to "0" to disable the idle
       limit for long-lived SSE/WebSocket sessions; with 0 a local client can
@@ -122,23 +122,28 @@ Configuration files:
   read-only into the sandbox (an empty read-only placeholder is mounted when
   it is absent): the sandboxed workload can neither modify nor create it, and
   any write-back (the persistent port) happens host-side before the sandbox
-  starts. Keys are net, net_backend, allow_hosts (string or list), key, port,
-  remote_pair (bool), seccomp (bool), tty (isolated|shared), pass_env (string
-  or list), tunnel_idle (number), identity (project|shared|off), lan
-  (off|auto|<ipv4>[:port]|0.0.0.0[:port]) and lan_cors (string or list). Real
-  OPENCODE_SANDBOX_* environment variables always take precedence over file
-  values. Unknown keys, wrong types and malformed YAML are fatal. The file is
-  parsed by a small built-in YAML-subset reader (comments, scalars, block/flow
-  lists; no nested mappings, anchors or tabs).
+  starts. Settings are grouped one level deep under four groups:
+    network: mode (proxy|offline|host), backend (auto|pasta|slirp4netns),
+      allow_hosts (string or list), port (int), tunnel_idle (number, seconds);
+    pairing: remote (bool), lan (off|auto|<ipv4>[:port]|0.0.0.0[:port]),
+      lan_cors (string or list);
+    project: key (state-dir key), identity (project|shared|off);
+    runtime: seccomp (bool), tty (isolated|shared), extra_env (string or list).
+  Each leaf maps to the matching OPENCODE_SANDBOX_<GROUP>_<LEAF> env var
+  (e.g. network.mode <-> OPENCODE_SANDBOX_NETWORK_MODE). Real environment
+  variables always take precedence over file values. Unknown groups/keys,
+  wrong types and malformed YAML are fatal. The file is parsed by a small
+  built-in YAML-subset reader (comments, scalars, block/flow lists and one
+  level of nested mapping; no deeper nesting, anchors or tabs).
 
 The sandboxed process starts from a cleared environment: only HOME, PATH,
 SDKMAN_DIR, JAVA_HOME, the proxy variables and a small locale/terminal
 passthrough list (ENV_PASSTHROUGH) are forwarded; extras come from
-OPENCODE_SANDBOX_PASS_ENV. The in-sandbox service.json gets a sandbox-only
-password and never the host one; with a persistent identity (remote_pair or
-lan) that password is reused across runs so clients stay paired.
+OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV. The in-sandbox service.json gets a sandbox-only
+password and never the host one; with a persistent identity (pairing.remote or
+pairing.lan) that password is reused across runs so clients stay paired.
 
-When remote_pair or lan is enabled the launcher starts a host-side pairing
+When pairing.remote or pairing.lan is enabled the launcher starts a host-side pairing
 helper: once the in-sandbox server answers on its loopback-published port (in
 remote mode, once the tunnel URL is advertised too), it creates one one-time
 opencode pairing code, prints `<url>/auth/connect/<code>` once on stderr, and
@@ -148,12 +153,12 @@ terminal-scannable QR code (Unicode half blocks, quiet border) of opencode's
 pairing payload {"code": ..., "urls": [...]} to
 ~/.local/state/opencode-sandbox/pair/<project-key>-qr.txt with mode 0600.
 Codes expire (typically five minutes) and are single-use, so only the endpoint
-and password persist. For remote_pair in proxy mode the sandbox server is also
+and password persist. For pairing.remote in proxy mode the sandbox server is also
 published on host loopback (password-protected) so the helper can reach it;
-for lan the existing relay publish port is used. The pairing state files are
+for pairing.lan the existing relay publish port is used. The pairing state files are
 outside the sandbox binds; `pair` is a reserved project key.
 
-Without remote_pair or lan the launcher creates no identity store, takes no
+Without pairing.remote or pairing.lan the launcher creates no identity store, takes no
 identity lock, starts no LAN relay, claims no port and writes no config: the
 exposure is exactly the allowlisted outbound proxy (or offline/host network).
 LAN ingress does not widen egress; the proxy allowlist still applies.
@@ -165,14 +170,14 @@ and can read ~/.config/opencode. The proxy allowlist includes the providers
 those keys belong to, so proxied egress is not credential isolation — point
 SHARE_DIR at a scratch tree when running untrusted projects.
 
-OPENCODE_SANDBOX_SECCOMP=0 removes syscall filtering (defense in depth); the
+OPENCODE_SANDBOX_RUNTIME_SECCOMP=0 removes syscall filtering (defense in depth); the
 read-only binds still hold because bwrap starts the workload without any
-capabilities, which the E2E suite pins. OPENCODE_SANDBOX_TTY=shared drops
+capabilities, which the E2E suite pins. OPENCODE_SANDBOX_RUNTIME_TTY=shared drops
 bwrap --new-session so the TUI resizes, and relies on the seccomp filter alone
 to block TIOCSTI terminal injection; the launcher therefore refuses that mode
 when seccomp is disabled.
 
-The slirp4netns proxy backend (see OPENCODE_SANDBOX_NET_BACKEND) is opt-in and
+The slirp4netns proxy backend (see OPENCODE_SANDBOX_NETWORK_BACKEND) is opt-in and
 weaker than pasta: the sandbox reaches host loopback and the internet via NAT,
 so its egress is not limited to the allowlisted proxy unless an nftables egress
 filter is installed (done automatically when nft and nsenter are available).
@@ -233,7 +238,7 @@ DEFAULT_ALLOW_HOSTS = (
 )
 PROXY_PORT = 443
 
-# Opt-in `opencode pair --remote` support. When OPENCODE_SANDBOX_REMOTE_PAIR is
+# Opt-in `opencode pair --remote` support. When OPENCODE_SANDBOX_PAIRING_REMOTE is
 # truthy the sandbox gets a writable copy of CONFIG_DIR and these extra hosts
 # are added to the proxy allowlist (the OpenTunnel relay/control plane).
 REMOTE_PAIR_TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -242,18 +247,18 @@ REMOTE_PAIR_ALLOW_HOSTS = (
 )
 
 # Persistent identity settings (identity/persistent-connections.md). Both
-# surfaces default to off: without remote_pair or lan the launcher creates no
+# surfaces default to off: without pairing.remote or pairing.lan the launcher creates no
 # identity store, takes no lock and writes no config.
 IDENTITY_SCOPES = ("project", "shared", "off")
 DEFAULT_IDENTITY_SCOPE = "project"
 
-# Terminal attachment (OPENCODE_SANDBOX_TTY). `isolated` (default) runs the
+# Terminal attachment (OPENCODE_SANDBOX_RUNTIME_TTY). `isolated` (default) runs the
 # sandboxed command in its own terminal session (bwrap --new-session), so the
 # kernel blocks TIOCSTI keystroke injection into the host terminal. `shared`
 # keeps the sandbox in the terminal's session so the TUI receives SIGWINCH and
 # tracks window resizes (tmux splits, GUI terminal resize); TIOCSTI is then
 # blocked by the seccomp filter instead, and refused when that filter is
-# unavailable (OPENCODE_SANDBOX_SECCOMP=0 or an unsupported architecture).
+# unavailable (OPENCODE_SANDBOX_RUNTIME_SECCOMP=0 or an unsupported architecture).
 TTY_MODES = ("isolated", "shared")
 DEFAULT_TTY_MODE = "isolated"
 IDENTITY_DIR_NAME = "identity"
@@ -275,7 +280,7 @@ ROUTE_LABEL_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 LAN_MAX_CONNECTIONS = 64
 LAN_UPSTREAM_RETRY = 2.0
 LAN_UPSTREAM_RETRY_INTERVAL = 0.05
-# RFC1918 only: `lan: auto` never advertises link-local, CGNAT or loopback.
+# RFC1918 only: `pairing.lan: auto` never advertises link-local, CGNAT or loopback.
 RFC1918_NETWORKS = tuple(
     ipaddress.ip_network(value)
     for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
@@ -378,7 +383,7 @@ SENSITIVE_ENV_PATTERN = re.compile(
     r"|^AWS_|^GH_|^GITHUB_|^OPENAI_|^ANTHROPIC_|^OPENROUTER_",
     re.IGNORECASE,
 )
-# Managed by the launcher itself; OPENCODE_SANDBOX_PASS_ENV must not touch them.
+# Managed by the launcher itself; OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV must not touch them.
 RESERVED_ENV = frozenset(
     {
         "HOME",
@@ -405,20 +410,28 @@ RESERVED_ENV = frozenset(
 # untrusted repository content, so it is bound read-only into the sandbox (see
 # main()) and any write-back is host-side before the sandbox starts.
 CONFIG_FILE_NAME = "opencode-sandbox.yaml"
+# YAML settings are grouped one level deep. A leaf is addressed internally as
+# ``group.leaf`` (dotted) and maps 1:1 to an OPENCODE_SANDBOX_* env var.
+CONFIG_GROUPS: dict[str, tuple[str, ...]] = {
+    "network": ("mode", "backend", "allow_hosts", "port", "tunnel_idle"),
+    "pairing": ("remote", "lan", "lan_cors"),
+    "project": ("key", "identity"),
+    "runtime": ("seccomp", "tty", "extra_env"),
+}
 CONFIG_KEY_ENV: dict[str, str] = {
-    "net": "OPENCODE_SANDBOX_NET",
-    "net_backend": "OPENCODE_SANDBOX_NET_BACKEND",
-    "allow_hosts": "OPENCODE_SANDBOX_ALLOW_HOSTS",
-    "key": "OPENCODE_SANDBOX_KEY",
-    "port": "OPENCODE_SANDBOX_PORT",
-    "remote_pair": "OPENCODE_SANDBOX_REMOTE_PAIR",
-    "seccomp": "OPENCODE_SANDBOX_SECCOMP",
-    "tty": "OPENCODE_SANDBOX_TTY",
-    "pass_env": "OPENCODE_SANDBOX_PASS_ENV",
-    "tunnel_idle": "OPENCODE_SANDBOX_TUNNEL_IDLE",
-    "identity": "OPENCODE_SANDBOX_IDENTITY",
-    "lan": "OPENCODE_SANDBOX_LAN",
-    "lan_cors": "OPENCODE_SANDBOX_LAN_CORS",
+    "network.mode": "OPENCODE_SANDBOX_NETWORK_MODE",
+    "network.backend": "OPENCODE_SANDBOX_NETWORK_BACKEND",
+    "network.allow_hosts": "OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS",
+    "network.port": "OPENCODE_SANDBOX_NETWORK_PORT",
+    "network.tunnel_idle": "OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE",
+    "pairing.remote": "OPENCODE_SANDBOX_PAIRING_REMOTE",
+    "pairing.lan": "OPENCODE_SANDBOX_PAIRING_LAN",
+    "pairing.lan_cors": "OPENCODE_SANDBOX_PAIRING_LAN_CORS",
+    "project.key": "OPENCODE_SANDBOX_PROJECT_KEY",
+    "project.identity": "OPENCODE_SANDBOX_PROJECT_IDENTITY",
+    "runtime.seccomp": "OPENCODE_SANDBOX_RUNTIME_SECCOMP",
+    "runtime.tty": "OPENCODE_SANDBOX_RUNTIME_TTY",
+    "runtime.extra_env": "OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV",
 }
 _YAML_INT_RE = re.compile(r"[+-]?[0-9]+")
 _YAML_FLOAT_RE = re.compile(
@@ -568,7 +581,7 @@ CLONE_NAMESPACE_FLAGS = 0x7E020080  # CLONE_NEW* flags
 SOCK_DOMAIN_ALLOWLIST = (1, 2, 10, 16)  # AF_UNIX, AF_INET, AF_INET6, AF_NETLINK
 # ioctl request (args[1]) that pushes characters into the tty input queue; a
 # sandboxed process could otherwise type into the host terminal and make the
-# user's shell run commands. Denied so `OPENCODE_SANDBOX_TTY=shared` (no
+# user's shell run commands. Denied so `OPENCODE_SANDBOX_RUNTIME_TTY=shared` (no
 # --new-session) keeps the anti-injection property.
 TIOCSTI = 0x5412
 
@@ -693,7 +706,7 @@ def build_seccomp_filter() -> bytes | None:
 
 
 def open_seccomp_filter() -> BinaryIO | None:
-    if os.environ.get("OPENCODE_SANDBOX_SECCOMP", "1") == "0":
+    if os.environ.get("OPENCODE_SANDBOX_RUNTIME_SECCOMP", "1") == "0":
         return None
     data = build_seccomp_filter()
     if data is None:
@@ -897,58 +910,111 @@ def _parse_yaml_value(raw: str, source: str, lineno: int) -> object:
 
 
 def parse_sandbox_yaml(text: str, source: str = "<config>") -> dict[str, object]:
-    """Parse the documented YAML subset into a top-level mapping.
+    """Parse the documented YAML subset into a one-level-nested mapping.
 
     Supports comments, scalar values, booleans, ints/floats, quoted strings,
-    block lists and one-line flow lists. Nested mappings and anchors are not
-    supported and fail closed.
+    block lists, one-line flow lists and a single level of nested mappings (a
+    group key whose indented children are leaves). Deeper nesting, anchors,
+    aliases and tags are not supported and fail closed.
     """
     data: dict[str, object] = {}
-    pending_list: list[object] | None = None
-    pending_indent = 0
+    # Top-level key whose value was not inline (empty rest): it may become a
+    # block list, a nested mapping, or remain an empty list when nothing follows.
+    open_key: str | None = None
+    open_is_group: bool | None = None  # None undecided, True mapping, False list
+    open_indent = 0
+    open_list: list[object] | None = None
+    group_map: dict[str, object] | None = None
+    leaf_key: str | None = None  # group leaf whose block list is being read
+    leaf_indent = 0
+
+    def fail(lineno: int, message: str) -> NoReturn:
+        raise YamlSubsetError(f"{source}:{lineno}: {message}")
+
+    def parse_key(stripped: str, lineno: int) -> tuple[str, str]:
+        if ":" not in stripped:
+            fail(lineno, "expected 'key: value'")
+        key, _sep, rest = stripped.partition(":")
+        key = key.strip()
+        if not re.fullmatch(r"[a-z_][a-z0-9_]*", key):
+            fail(lineno, f"invalid key {key!r}")
+        return key, rest.strip()
+
     for lineno, raw_line in enumerate(text.splitlines(), 1):
         leading = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
         if "\t" in leading:
-            raise YamlSubsetError(
-                f"{source}:{lineno}: tabs are not allowed for indentation"
-            )
+            fail(lineno, "tabs are not allowed for indentation")
         line = _strip_yaml_comment(raw_line).rstrip()
         if not line.strip():
             continue
         indent = len(line) - len(line.lstrip(" "))
         stripped = line.strip()
         if stripped == "-" or stripped.startswith("- "):
-            if pending_list is None:
-                raise YamlSubsetError(
-                    f"{source}:{lineno}: list item without a mapping key"
-                )
-            if indent < pending_indent:
-                raise YamlSubsetError(
-                    f"{source}:{lineno}: list item is not indented under its key"
-                )
             item_raw = stripped[1:].strip()
             if not item_raw:
-                raise YamlSubsetError(f"{source}:{lineno}: empty list item")
-            pending_list.append(_parse_yaml_scalar(item_raw, source, lineno))
+                fail(lineno, "empty list item")
+            item = _parse_yaml_scalar(item_raw, source, lineno)
+            if leaf_key is not None and indent >= leaf_indent:
+                assert group_map is not None
+                leaf_list = group_map[leaf_key]
+                assert isinstance(leaf_list, list)
+                leaf_list.append(item)
+                continue
+            if (
+                open_key is not None
+                and open_is_group is not True
+                and indent >= open_indent
+            ):
+                if open_is_group is None:
+                    open_is_group = False
+                    open_list = []
+                    data[open_key] = open_list
+                assert open_list is not None
+                open_list.append(item)
+                continue
+            fail(lineno, "list item without a mapping key")
+        # key: value line
+        key, rest = parse_key(stripped, lineno)
+        if indent == 0:
+            if open_key is not None and open_is_group is None:
+                data[open_key] = []
+            open_key = None
+            open_is_group = None
+            open_list = None
+            group_map = None
+            leaf_key = None
+            if key in data:
+                fail(lineno, f"duplicate key {key!r}")
+            if rest:
+                data[key] = _parse_yaml_value(rest, source, lineno)
+            else:
+                open_key = key
+                open_indent = indent
             continue
-        pending_list = None
-        if indent != 0:
-            raise YamlSubsetError(f"{source}:{lineno}: unexpected indentation")
-        if ":" not in stripped:
-            raise YamlSubsetError(f"{source}:{lineno}: expected 'key: value'")
-        key, _sep, rest = stripped.partition(":")
-        key = key.strip()
-        if not re.fullmatch(r"[a-z_][a-z0-9_]*", key):
-            raise YamlSubsetError(f"{source}:{lineno}: invalid key {key!r}")
-        if key in data:
-            raise YamlSubsetError(f"{source}:{lineno}: duplicate key {key!r}")
-        rest = rest.strip()
+        # indented line: child of a nested mapping
+        if open_key is None:
+            fail(lineno, "unexpected indentation")
+        if leaf_key is not None and indent > leaf_indent:
+            fail(lineno, "nested mappings are deeper than one level")
+        if open_is_group is False:
+            fail(lineno, "expected a list item")
+        if open_is_group is None:
+            open_is_group = True
+            group_map = {}
+            data[open_key] = group_map
+        assert group_map is not None
+        leaf_key = None
+        if key in group_map:
+            fail(lineno, f"duplicate key {key!r}")
         if rest:
-            data[key] = _parse_yaml_value(rest, source, lineno)
+            group_map[key] = _parse_yaml_value(rest, source, lineno)
         else:
-            pending_list = []
-            pending_indent = indent
-            data[key] = pending_list
+            leaf_list = []
+            group_map[key] = leaf_list
+            leaf_key = key
+            leaf_indent = indent
+    if open_key is not None and open_is_group is None:
+        data[open_key] = []
     return data
 
 
@@ -956,28 +1022,35 @@ def _config_file_value(key: str, value: object, source: str) -> str:
     def type_error(expected: str) -> NoReturn:
         die(f"invalid value for {key!r} in {source} (expected {expected})")
 
-    if key in ("net", "net_backend", "key", "identity", "lan", "tty"):
+    if key in (
+        "network.mode",
+        "network.backend",
+        "pairing.lan",
+        "project.key",
+        "project.identity",
+        "runtime.tty",
+    ):
         if not isinstance(value, str):
             type_error("a string")
         return value
-    if key in ("allow_hosts", "pass_env", "lan_cors"):
+    if key in ("network.allow_hosts", "pairing.lan_cors", "runtime.extra_env"):
         if isinstance(value, str):
             return value
         if isinstance(value, list) and all(isinstance(item, str) for item in value):
             return " ".join(value)
         type_error("a string or list of strings")
-    if key == "port":
+    if key == "network.port":
         if isinstance(value, bool) or not isinstance(value, int):
             type_error("an integer")
         return str(value)
-    if key == "tunnel_idle":
+    if key == "network.tunnel_idle":
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             type_error("a number")
         return str(value)
-    if key in ("remote_pair", "seccomp"):
+    if key in ("pairing.remote", "runtime.seccomp"):
         if not isinstance(value, bool):
             type_error("a boolean (true/false)")
-        if key == "remote_pair":
+        if key == "pairing.remote":
             return "true" if value else "false"
         return "1" if value else "0"
     raise AssertionError(f"unhandled config key {key!r}")
@@ -995,13 +1068,25 @@ def read_sandbox_config_file(path: Path) -> dict[str, str]:
     except YamlSubsetError as exc:
         die(f"invalid config file: {exc}")
     result: dict[str, str] = {}
-    for key, value in parsed.items():
-        if key not in CONFIG_KEY_ENV:
+    for group, mapping in parsed.items():
+        if group not in CONFIG_GROUPS:
             die(
-                f"unknown config key {key!r} in {source} "
-                f"(supported: {', '.join(CONFIG_KEY_ENV)})"
+                f"unknown config group {group!r} in {source} "
+                f"(supported: {', '.join(CONFIG_GROUPS)})"
             )
-        result[key] = _config_file_value(key, value, source)
+        if not isinstance(mapping, dict):
+            die(
+                f"invalid config group {group!r} in {source} "
+                "(expected a mapping of settings)"
+            )
+        for leaf, value in mapping.items():
+            flat = f"{group}.{leaf}"
+            if leaf not in CONFIG_GROUPS[group] or flat not in CONFIG_KEY_ENV:
+                die(
+                    f"unknown config key {flat!r} in {source} "
+                    f"(supported: {', '.join(CONFIG_KEY_ENV)})"
+                )
+            result[flat] = _config_file_value(flat, value, source)
     return result
 
 
@@ -1031,17 +1116,17 @@ def apply_sandbox_config(project_dir: Path, home: Path | None = None) -> None:
 
 def project_key_from_env(project_dir: Path) -> str:
     """Per-project sandbox key used as a single path component."""
-    raw = os.environ.get("OPENCODE_SANDBOX_KEY")
+    raw = os.environ.get("OPENCODE_SANDBOX_PROJECT_KEY")
     if raw is None:
         return hashlib.sha256(str(project_dir).encode()).hexdigest()[:16]
     if not KEY_PATTERN.fullmatch(raw):
         die(
-            f"invalid OPENCODE_SANDBOX_KEY: {raw!r} "
+            f"invalid OPENCODE_SANDBOX_PROJECT_KEY: {raw!r} "
             "(expected [A-Za-z0-9][A-Za-z0-9._-]{0,63})"
         )
     if raw in RESERVED_KEYS:
         die(
-            f"invalid OPENCODE_SANDBOX_KEY: {raw!r} is reserved "
+            f"invalid OPENCODE_SANDBOX_PROJECT_KEY: {raw!r} is reserved "
             f"({', '.join(sorted(RESERVED_KEYS))})"
         )
     return raw
@@ -1065,26 +1150,26 @@ def load_sandbox_config_parts(
 
 def selected_identity_scope() -> str:
     """Identity persistence scope: ``project`` (default), ``shared`` or ``off``."""
-    raw = os.environ.get("OPENCODE_SANDBOX_IDENTITY", DEFAULT_IDENTITY_SCOPE)
+    raw = os.environ.get("OPENCODE_SANDBOX_PROJECT_IDENTITY", DEFAULT_IDENTITY_SCOPE)
     if raw not in IDENTITY_SCOPES:
         die(
-            f"invalid OPENCODE_SANDBOX_IDENTITY: {raw!r} "
+            f"invalid OPENCODE_SANDBOX_PROJECT_IDENTITY: {raw!r} "
             f"(expected {'|'.join(IDENTITY_SCOPES)})"
         )
     return raw
 
 
 def identity_reset_requested() -> bool:
-    """True when OPENCODE_SANDBOX_IDENTITY_RESET=1 (env-only, no YAML key)."""
-    return os.environ.get("OPENCODE_SANDBOX_IDENTITY_RESET") == "1"
+    """True when OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1 (env-only, no YAML key)."""
+    return os.environ.get("OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET") == "1"
 
 
 def selected_tty_mode() -> str:
     """Terminal attachment: ``isolated`` (default) or ``shared``."""
-    raw = os.environ.get("OPENCODE_SANDBOX_TTY", DEFAULT_TTY_MODE)
+    raw = os.environ.get("OPENCODE_SANDBOX_RUNTIME_TTY", DEFAULT_TTY_MODE)
     if raw not in TTY_MODES:
         die(
-            f"invalid OPENCODE_SANDBOX_TTY: {raw!r} "
+            f"invalid OPENCODE_SANDBOX_RUNTIME_TTY: {raw!r} "
             f"(expected {'|'.join(TTY_MODES)})"
         )
     return raw
@@ -1092,7 +1177,7 @@ def selected_tty_mode() -> str:
 
 @dataclass(frozen=True)
 class LanSpec:
-    """Parsed ``OPENCODE_SANDBOX_LAN`` value."""
+    """Parsed ``OPENCODE_SANDBOX_PAIRING_LAN`` value."""
 
     address: str  # "auto", "0.0.0.0" or an IPv4 literal
     port: int | None
@@ -1116,28 +1201,28 @@ def parse_lan_spec(value: str) -> LanSpec | None:
     if raw == "auto":
         return LanSpec("auto", None)
     if raw.startswith("auto:"):
-        return LanSpec("auto", _parse_port(raw[5:], "OPENCODE_SANDBOX_LAN"))
+        return LanSpec("auto", _parse_port(raw[5:], "OPENCODE_SANDBOX_PAIRING_LAN"))
     address, separator, port_text = raw.rpartition(":")
     if separator:
         if ":" in address:
-            die(f"invalid OPENCODE_SANDBOX_LAN: {value!r} (expected {expected})")
-        port = _parse_port(port_text, "OPENCODE_SANDBOX_LAN")
+            die(f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected {expected})")
+        port = _parse_port(port_text, "OPENCODE_SANDBOX_PAIRING_LAN")
     else:
         address, port = raw, None
     try:
         parsed = ipaddress.ip_address(address)
     except ValueError:
-        die(f"invalid OPENCODE_SANDBOX_LAN: {value!r} (expected {expected})")
+        die(f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected {expected})")
     if not isinstance(parsed, ipaddress.IPv4Address):
-        die(f"invalid OPENCODE_SANDBOX_LAN: {value!r} (expected an IPv4 address)")
+        die(f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected an IPv4 address)")
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.bind((address, 0))
     except OSError as exc:
-        die(f"invalid OPENCODE_SANDBOX_LAN: {value!r} (not bindable: {exc})")
+        die(f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (not bindable: {exc})")
     if address == "127.0.0.1":
         print(
-            "warning: OPENCODE_SANDBOX_LAN=127.0.0.1 is not a LAN address; "
+            "warning: OPENCODE_SANDBOX_PAIRING_LAN=127.0.0.1 is not a LAN address; "
             "LAN clients cannot connect to the sandbox",
             file=sys.stderr,
         )
@@ -1192,7 +1277,7 @@ def interface_addresses() -> list[tuple[str, str]]:
 
 
 def discover_lan_ip() -> str | None:
-    """Private non-loopback IPv4 for ``lan: auto``; ``None`` when unavailable."""
+    """Private non-loopback IPv4 for ``pairing.lan: auto``; ``None`` when unavailable."""
     route_ip = _default_route_ipv4()
     interfaces = interface_addresses()
     if route_ip and _is_private_ipv4(route_ip):
@@ -1214,7 +1299,7 @@ def resolve_lan_address(spec: LanSpec) -> str:
     address = discover_lan_ip()
     if address is None:
         die(
-            "OPENCODE_SANDBOX_LAN=auto found no private IPv4 LAN address; "
+            "OPENCODE_SANDBOX_PAIRING_LAN=auto found no private IPv4 LAN address; "
             "set it explicitly"
         )
     return address
@@ -1249,7 +1334,7 @@ def print_lan_pairing(address: str, port: int, cors: Sequence[str]) -> None:
         print(f"LAN: http://{ip}:{port}", file=sys.stderr)
     if not cors:
         print(
-            "hint: browser clients need OPENCODE_SANDBOX_LAN_CORS set to "
+            "hint: browser clients need OPENCODE_SANDBOX_PAIRING_LAN_CORS set to "
             "their origin",
             file=sys.stderr,
         )
@@ -1265,14 +1350,14 @@ def _valid_origin_host(host: str) -> bool:
 
 
 def parse_lan_cors(value: str) -> list[str]:
-    """Parse and validate ``lan_cors`` origins (HTTP(S) origins, no paths)."""
+    """Parse and validate ``pairing.lan_cors`` origins (HTTP(S) origins, no paths)."""
     origins: list[str] = []
     for origin in split_patterns(value):
         try:
             parts = urlsplit(origin)
         except ValueError:
             die(
-                f"invalid OPENCODE_SANDBOX_LAN_CORS origin: {origin!r} "
+                f"invalid OPENCODE_SANDBOX_PAIRING_LAN_CORS origin: {origin!r} "
                 "(expected http(s)://host[:port] without a path or credentials)"
             )
         try:
@@ -1294,7 +1379,7 @@ def parse_lan_cors(value: str) -> list[str]:
             or _port == 0
         ):
             die(
-                f"invalid OPENCODE_SANDBOX_LAN_CORS origin: {origin!r} "
+                f"invalid OPENCODE_SANDBOX_PAIRING_LAN_CORS origin: {origin!r} "
                 "(expected http(s)://host[:port] without a path or credentials)"
             )
         # Scheme and host are case-insensitive for browsers; normalize so
@@ -1398,7 +1483,7 @@ def identity_dir_path(scope: str, project_key: str) -> Path:
 def _identity_error(path: Path, reason: str) -> NoReturn:
     die(
         f"invalid identity state at {path}: {reason}; "
-        "set OPENCODE_SANDBOX_IDENTITY_RESET=1 to re-pair"
+        "set OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1 to re-pair"
     )
 
 
@@ -1509,8 +1594,8 @@ def acquire_identity_lock(lock_path: Path, scope_label: str) -> int:
         os.close(fd)
         die(
             f"another opencode-sandbox run holds the {scope_label} identity "
-            f"lock; wait for it to exit, use OPENCODE_SANDBOX_KEY=<other> for "
-            "an independent identity, or set OPENCODE_SANDBOX_IDENTITY=off for "
+            f"lock; wait for it to exit, use OPENCODE_SANDBOX_PROJECT_KEY=<other> for "
+            "an independent identity, or set OPENCODE_SANDBOX_PROJECT_IDENTITY=off for "
             f"a non-persistent session ({exc})"
         )
     try:
@@ -1643,8 +1728,36 @@ def extract_remote_identity(
     return {"remote": {"route": route}, "remoteAccepted": accepted}
 
 
+def _config_has_port(parsed: dict[str, object]) -> bool:
+    network = parsed.get("network")
+    return isinstance(network, dict) and "port" in network
+
+
+def _append_config_port(text: str, port: int) -> str:
+    """Add ``network.port`` to a config file, preserving existing content."""
+    lines = text.splitlines(keepends=True)
+    for index, raw in enumerate(lines):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if raw[:1].isspace() or not re.match(r"network\s*:", raw):
+            continue
+        child_indent = "  "
+        for follower in lines[index + 1 :]:
+            if not follower.strip() or follower.lstrip().startswith("#"):
+                continue
+            if follower[:1].isspace():
+                child_indent = follower[: len(follower) - len(follower.lstrip(" "))]
+            break
+        lines.insert(index + 1, f"{child_indent}port: {port}\n")
+        return "".join(lines)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + CONFIG_PORT_COMMENT + f"network:\n  port: {port}\n"
+
+
 def claim_config_port(path: Path, port: int, create_mode: int) -> bool:
-    """Append a persistent ``port:`` to a config file; no-op if one exists.
+    """Add a persistent ``network.port`` to a config file; no-op if present.
 
     Existing text and comments are preserved. The parent directory is opened
     with ``O_NOFOLLOW`` and the append is written and renamed through that fd,
@@ -1697,11 +1810,9 @@ def claim_config_port(path: Path, port: int, create_mode: int) -> bool:
                 parsed = parse_sandbox_yaml(text, str(path))
             except YamlSubsetError as exc:
                 raise OSError(str(exc)) from exc
-            if "port" in parsed:
+            if _config_has_port(parsed):
                 return False
-        if text and not text.endswith("\n"):
-            text += "\n"
-        updated = text + CONFIG_PORT_COMMENT + f"port: {port}\n"
+        updated = _append_config_port(text, port)
         # A foreign writer (the sandbox does not take the claim lock) must not
         # be silently clobbered; abort if the file changed since we read it.
         try:
@@ -1711,7 +1822,7 @@ def claim_config_port(path: Path, port: int, create_mode: int) -> bool:
         if current != original:
             if current is not None:
                 try:
-                    if "port" in parse_sandbox_yaml(current, str(path)):
+                    if _config_has_port(parse_sandbox_yaml(current, str(path))):
                         return False
                 except YamlSubsetError:
                     pass
@@ -1758,16 +1869,16 @@ def port_is_free(host: str, port: int) -> bool:
 
 
 def extra_passthrough_names() -> list[str]:
-    """Additional variable names from OPENCODE_SANDBOX_PASS_ENV."""
+    """Additional variable names from OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV."""
     names: list[str] = []
-    for name in split_patterns(os.environ.get("OPENCODE_SANDBOX_PASS_ENV", "")):
+    for name in split_patterns(os.environ.get("OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV", "")):
         if not PASS_ENV_PATTERN.fullmatch(name):
-            die(f"invalid OPENCODE_SANDBOX_PASS_ENV entry: {name!r}")
+            die(f"invalid OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV entry: {name!r}")
         if name.upper() in RESERVED_ENV:
-            die(f"OPENCODE_SANDBOX_PASS_ENV must not override {name}")
+            die(f"OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV must not override {name}")
         if SENSITIVE_ENV_PATTERN.search(name):
             die(
-                f"OPENCODE_SANDBOX_PASS_ENV must not forward secret-like {name!r} "
+                f"OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV must not forward secret-like {name!r} "
                 "(values appear in the process argv; use auth.json instead)"
             )
         if name not in names:
@@ -1776,17 +1887,17 @@ def extra_passthrough_names() -> list[str]:
 
 
 def tunnel_idle_timeout() -> float:
-    """Per-tunnel idle limit from OPENCODE_SANDBOX_TUNNEL_IDLE (0 disables)."""
-    raw = os.environ.get("OPENCODE_SANDBOX_TUNNEL_IDLE")
+    """Per-tunnel idle limit from OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE (0 disables)."""
+    raw = os.environ.get("OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE")
     if raw is None:
         return TUNNEL_IDLE_TIMEOUT
     try:
         value = float(raw)
     except ValueError:
-        die(f"invalid OPENCODE_SANDBOX_TUNNEL_IDLE: {raw!r}")
+        die(f"invalid OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE: {raw!r}")
     if not math.isfinite(value) or value < 0:
         die(
-            f"invalid OPENCODE_SANDBOX_TUNNEL_IDLE: {raw!r} "
+            f"invalid OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE: {raw!r} "
             "(expected finite seconds, 0 disables)"
         )
     return value
@@ -1795,14 +1906,14 @@ def tunnel_idle_timeout() -> float:
 def select_net_backend() -> tuple[str, str]:
     """Pick the proxy-mode network helper: ``(name, binary_path)``.
 
-    OPENCODE_SANDBOX_NET_BACKEND pins one helper; ``auto`` (the default)
+    OPENCODE_SANDBOX_NETWORK_BACKEND pins one helper; ``auto`` (the default)
     requires pasta and fails closed, pointing at the slirp4netns opt-in. The
     weaker slirp4netns helper is never selected implicitly.
     """
-    requested = os.environ.get("OPENCODE_SANDBOX_NET_BACKEND", "auto")
+    requested = os.environ.get("OPENCODE_SANDBOX_NETWORK_BACKEND", "auto")
     if requested not in NET_BACKENDS:
         die(
-            f"invalid OPENCODE_SANDBOX_NET_BACKEND: {requested} "
+            f"invalid OPENCODE_SANDBOX_NETWORK_BACKEND: {requested} "
             "(auto|pasta|slirp4netns)"
         )
     packages = {"pasta": "passt package", "slirp4netns": "slirp4netns package"}
@@ -1813,7 +1924,7 @@ def select_net_backend() -> tuple[str, str]:
         die(
             "pasta not found in PATH (passt package). Install passt, or opt in "
             "to the weaker slirp4netns fallback with "
-            "OPENCODE_SANDBOX_NET_BACKEND=slirp4netns (it exposes host "
+            "OPENCODE_SANDBOX_NETWORK_BACKEND=slirp4netns (it exposes host "
             "loopback at 10.0.2.2, and without nft+nsenter, full NAT egress)"
         )
     found = shutil.which(requested)
@@ -1885,14 +1996,14 @@ def install_slirp_egress_filter(
     except subprocess.TimeoutExpired:
         die(
             "timed out installing the slirp4netns egress filter "
-            "(use the pasta backend instead, or OPENCODE_SANDBOX_NET=offline)"
+            "(use the pasta backend instead, or OPENCODE_SANDBOX_NETWORK_MODE=offline)"
         )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         suffix = f": {detail}" if detail else ""
         die(
             f"failed to install the slirp4netns egress filter{suffix} "
-            "(use the pasta backend instead, or OPENCODE_SANDBOX_NET=offline)"
+            "(use the pasta backend instead, or OPENCODE_SANDBOX_NETWORK_MODE=offline)"
         )
 
 
@@ -3540,8 +3651,8 @@ def _start_slirp(
 
 
 def remote_pair_enabled() -> bool:
-    """True when OPENCODE_SANDBOX_REMOTE_PAIR opts into in-sandbox --remote."""
-    raw = os.environ.get("OPENCODE_SANDBOX_REMOTE_PAIR", "")
+    """True when OPENCODE_SANDBOX_PAIRING_REMOTE opts into in-sandbox --remote."""
+    raw = os.environ.get("OPENCODE_SANDBOX_PAIRING_REMOTE", "")
     return raw.strip().lower() in REMOTE_PAIR_TRUTHY
 
 
@@ -3750,8 +3861,8 @@ def sweep_stale_dirs(
 def main() -> int:
     project_dir = Path.cwd().resolve()
     # Capture before config files populate the environment: an explicit env
-    # port must be distinguished from a YAML `port` when claiming one.
-    env_port_raw = os.environ.get("OPENCODE_SANDBOX_PORT")
+    # port must be distinguished from a YAML `network.port` when claiming one.
+    env_port_raw = os.environ.get("OPENCODE_SANDBOX_NETWORK_PORT")
     apply_sandbox_config(project_dir)
     project_key = project_key_from_env(project_dir)
     sandbox_state_dir = SANDBOX_ROOT / project_key
@@ -3759,17 +3870,17 @@ def main() -> int:
     # each other's port.
     sandbox_service_config = sandbox_state_dir / f"service-config-{os.getpid()}.json"
 
-    net_mode = os.environ.get("OPENCODE_SANDBOX_NET", "proxy")
+    net_mode = os.environ.get("OPENCODE_SANDBOX_NETWORK_MODE", "proxy")
     if net_mode not in {"proxy", "offline", "host"}:
-        die(f"invalid OPENCODE_SANDBOX_NET: {net_mode} (proxy|offline|host)")
+        die(f"invalid OPENCODE_SANDBOX_NETWORK_MODE: {net_mode} (proxy|offline|host)")
 
     tty_mode = selected_tty_mode()
 
     allow_hosts = split_patterns(
-        os.environ.get("OPENCODE_SANDBOX_ALLOW_HOSTS", DEFAULT_ALLOW_HOSTS)
+        os.environ.get("OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS", DEFAULT_ALLOW_HOSTS)
     )
     if net_mode == "proxy" and not allow_hosts:
-        die("OPENCODE_SANDBOX_ALLOW_HOSTS must not be empty in proxy mode")
+        die("OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS must not be empty in proxy mode")
     remote_pair = remote_pair_enabled()
     if remote_pair and net_mode == "proxy":
         extend_allow_hosts(allow_hosts)
@@ -3778,27 +3889,27 @@ def main() -> int:
     # Persistent identity and optional LAN surface (default-deny). `identity`
     # selects a scope; it never enables a surface on its own.
     identity_scope = selected_identity_scope()
-    lan_spec = parse_lan_spec(os.environ.get("OPENCODE_SANDBOX_LAN", "off"))
+    lan_spec = parse_lan_spec(os.environ.get("OPENCODE_SANDBOX_PAIRING_LAN", "off"))
     lan_enabled = lan_spec is not None
     if lan_enabled and remote_pair:
         die(
-            "OPENCODE_SANDBOX_REMOTE_PAIR and OPENCODE_SANDBOX_LAN are "
+            "OPENCODE_SANDBOX_PAIRING_REMOTE and OPENCODE_SANDBOX_PAIRING_LAN are "
             "mutually exclusive"
         )
     if lan_enabled and net_mode != "proxy":
         die(
-            "LAN access requires OPENCODE_SANDBOX_NET=proxy and the pasta "
+            "LAN access requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta "
             "backend"
         )
     identity_active = (remote_pair or lan_enabled) and identity_scope != "off"
     if (remote_pair or lan_enabled) and identity_scope == "off":
         print(
-            "warning: OPENCODE_SANDBOX_IDENTITY=off disables persistence; "
+            "warning: OPENCODE_SANDBOX_PROJECT_IDENTITY=off disables persistence; "
             "clients cannot reconnect after this run",
             file=sys.stderr,
         )
     lan_cors = (
-        parse_lan_cors(os.environ.get("OPENCODE_SANDBOX_LAN_CORS", ""))
+        parse_lan_cors(os.environ.get("OPENCODE_SANDBOX_PAIRING_LAN_CORS", ""))
         if lan_enabled
         else []
     )
@@ -3825,7 +3936,7 @@ def main() -> int:
             else "identity persistence is disabled for this run"
         )
         print(
-            "warning: OPENCODE_SANDBOX_REMOTE_PAIR is enabled; the sandbox gets "
+            "warning: OPENCODE_SANDBOX_PAIRING_REMOTE is enabled; the sandbox gets "
             f"a writable copy of the config directory and {reach}; {persistence}.",
             file=sys.stderr,
         )
@@ -3837,7 +3948,7 @@ def main() -> int:
         net_backend, net_bin = select_net_backend()
         if lan_enabled and net_backend != "pasta":
             die(
-                "LAN access requires OPENCODE_SANDBOX_NET=proxy and the pasta "
+                "LAN access requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta "
                 "backend"
             )
         if net_backend == "slirp4netns":
@@ -3856,7 +3967,7 @@ def main() -> int:
                     "warning: using the slirp4netns network backend without "
                     "nft/nsenter; the sandbox gets full NAT egress to the "
                     "internet plus host loopback at 10.0.2.2, so "
-                    "OPENCODE_SANDBOX_ALLOW_HOSTS does not constrain direct "
+                    "OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS does not constrain direct "
                     "connections (it only gates traffic through the CONNECT "
                     "proxy). Install passt, or nft and nsenter to lock egress.",
                     file=sys.stderr,
@@ -3966,34 +4077,34 @@ def main() -> int:
     if not bwrap_bin:
         die("bwrap not found in PATH (bubblewrap package)")
 
-    # Port policy: env > port inside `lan` > YAML `port` > auto-claim. The
+    # Port policy: env > port inside `pairing.lan` > YAML `network.port` > auto-claim. The
     # target of the first-claim write-back depends on the identity scope.
     user_cfg: dict[str, str] = {}
     project_cfg: dict[str, str] = {}
     if identity_active:
         user_cfg, project_cfg = load_sandbox_config_parts(project_dir)
-    if identity_active and identity_scope == "shared" and "port" in project_cfg:
+    if identity_active and identity_scope == "shared" and "network.port" in project_cfg:
         print(
             f"warning: ignoring port in {project_dir / CONFIG_FILE_NAME}: a "
             "project file must not move the shared identity endpoint",
             file=sys.stderr,
         )
         if not env_port_raw:
-            if "port" in user_cfg:
-                os.environ["OPENCODE_SANDBOX_PORT"] = user_cfg["port"]
+            if "network.port" in user_cfg:
+                os.environ["OPENCODE_SANDBOX_NETWORK_PORT"] = user_cfg["network.port"]
             else:
-                os.environ.pop("OPENCODE_SANDBOX_PORT", None)
+                os.environ.pop("OPENCODE_SANDBOX_NETWORK_PORT", None)
 
-    effective_port_raw = os.environ.get("OPENCODE_SANDBOX_PORT")
+    effective_port_raw = os.environ.get("OPENCODE_SANDBOX_NETWORK_PORT")
     configured_port: int | None = None
     if effective_port_raw:
         try:
             configured_port = int(effective_port_raw)
         except ValueError:
-            die(f"invalid OPENCODE_SANDBOX_PORT: {effective_port_raw}")
+            die(f"invalid OPENCODE_SANDBOX_NETWORK_PORT: {effective_port_raw}")
         if not 1 <= configured_port <= 65535:
             die(
-                f"invalid OPENCODE_SANDBOX_PORT: {effective_port_raw} "
+                f"invalid OPENCODE_SANDBOX_NETWORK_PORT: {effective_port_raw} "
                 "(expected 1-65535)"
             )
     lan_port = lan_spec.port if lan_spec is not None else None
@@ -4003,10 +4114,10 @@ def main() -> int:
         and configured_port != lan_port
     ):
         if env_port_raw:
-            source = "OPENCODE_SANDBOX_PORT"
-        elif project_cfg.get("port") == effective_port_raw:
+            source = "OPENCODE_SANDBOX_NETWORK_PORT"
+        elif project_cfg.get("network.port") == effective_port_raw:
             source = str(project_dir / CONFIG_FILE_NAME)
-        elif user_cfg.get("port") == effective_port_raw:
+        elif user_cfg.get("network.port") == effective_port_raw:
             source = str(HOME / ".config/opencode-sandbox" / CONFIG_FILE_NAME)
         else:
             source = "the configured port"
@@ -4398,7 +4509,7 @@ def main() -> int:
             # thing blocking TIOCSTI keystroke injection into the host terminal.
             # Fail closed rather than silently weakening isolation.
             die(
-                "OPENCODE_SANDBOX_TTY=shared needs the seccomp filter to block "
+                "OPENCODE_SANDBOX_RUNTIME_TTY=shared needs the seccomp filter to block "
                 "TIOCSTI (ioctl); enable seccomp or use tty=isolated"
             )
 
@@ -4598,7 +4709,7 @@ def main() -> int:
                     "warning: this remote run left no OpenTunnel identity in "
                     f"{identity_dir / OPENTUNNEL_DIR_NAME}; pairing may have "
                     "failed (check the opencode version/path, or set "
-                    "OPENCODE_SANDBOX_IDENTITY_RESET=1 to re-pair)",
+                    "OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1 to re-pair)",
                     file=sys.stderr,
                 )
         if pairing is not None:

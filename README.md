@@ -11,9 +11,9 @@ Run the [opencode](https://opencode.ai) CLI inside a [bubblewrap](https://github
 - **Single file, no packaging.** The `opencode-sandbox` script *is* the product — stdlib-only Python 3, no installer, no build step.
 - **Network isolation in three modes.** `proxy` (allowlisted `CONNECT` proxy, default), `offline` (loopback only), or `host` (legacy, shared network).
 - **Host allowlist.** Exact hosts and `*.domain` wildcards, enforced by a host-side asyncio proxy. Even allowlisted names are refused if they resolve to private/reserved ranges.
-- **Persistent remote/LAN endpoints.** Optionally keep the sandbox password, OpenTunnel identity/route and LAN address across runs (`identity: project|shared`), so paired clients reconnect. Remote pairing and LAN access are opt-in and mutually exclusive; a plain run still has no inbound listener.
+- **Persistent remote/LAN endpoints.** Optionally keep the sandbox password, OpenTunnel identity/route and LAN address across runs (`project.identity: project|shared`), so paired clients reconnect. Remote pairing and LAN access are opt-in and mutually exclusive; a plain run still has no inbound listener.
 - **Transport backends.** `pasta` (splice-only, egress limited to the proxy) by default; `slirp4netns` as an opt-in fallback with an automatic nftables egress lock when `nft`/`nsenter` are present.
-- **Defense in depth.** A hand-built seccomp BPF filter passed to `bwrap --seccomp` (toggle with `OPENCODE_SANDBOX_SECCOMP=0`).
+- **Defense in depth.** A hand-built seccomp BPF filter passed to `bwrap --seccomp` (toggle with `OPENCODE_SANDBOX_RUNTIME_SECCOMP=0`).
 - **Tidy isolation.** Read-only `~/.config/opencode`, cleared environment, `O_NOFOLLOW` + `0600`/`0700` files, PID-suffixed per-run state so concurrent launches don't clash, and stale-artifact sweeping for SIGKILL debris.
 
 ## Requirements
@@ -53,19 +53,19 @@ opencode-sandbox auth login
 
 ```sh
 # Default: allowlisted CONNECT proxy (needs pasta)
-OPENCODE_SANDBOX_NET=proxy opencode-sandbox run "..."
+OPENCODE_SANDBOX_NETWORK_MODE=proxy opencode-sandbox run "..."
 
 # No network at all (loopback only)
-OPENCODE_SANDBOX_NET=offline opencode-sandbox run "..."
+OPENCODE_SANDBOX_NETWORK_MODE=offline opencode-sandbox run "..."
 
 # Legacy: share the host network (no isolation)
-OPENCODE_SANDBOX_NET=host opencode-sandbox run "..."
+OPENCODE_SANDBOX_NETWORK_MODE=host opencode-sandbox run "..."
 ```
 
 ### Extending the allowlist
 
 ```sh
-OPENCODE_SANDBOX_ALLOW_HOSTS="api.example.com *.example.com" \
+OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS="api.example.com *.example.com" \
   opencode-sandbox run "..."
 ```
 
@@ -75,8 +75,8 @@ Expose the sandbox server through OpenTunnel (adds a writable copy of
 `~/.config/opencode` and the relay hosts to the allowlist):
 
 ```sh
-OPENCODE_SANDBOX_REMOTE_PAIR=1 opencode-sandbox
-OPENCODE_SANDBOX_REMOTE_PAIR=1 opencode-sandbox pair --remote
+OPENCODE_SANDBOX_PAIRING_REMOTE=1 opencode-sandbox
+OPENCODE_SANDBOX_PAIRING_REMOTE=1 opencode-sandbox pair --remote
 ```
 
 > This exposes the sandbox's own server to the internet and lets the sandbox
@@ -93,12 +93,12 @@ is also published on host loopback (password-protected) so the launcher can
 create those files; with `slirp4netns` or `offline` mode auto-pairing is
 unavailable.
 
-By default (`identity: project`) the sandbox password, the OpenTunnel identity
+By default (`project.identity: project`) the sandbox password, the OpenTunnel identity
 and the route label persist across runs, so a paired client reconnects without
 re-pairing. A second concurrent run of the same project fails fast; use
-`OPENCODE_SANDBOX_KEY=<other>` for an independent identity or
-`OPENCODE_SANDBOX_IDENTITY=off` for a non-persistent session.
-`OPENCODE_SANDBOX_IDENTITY_RESET=1` rotates the password and tunnel identity.
+`OPENCODE_SANDBOX_PROJECT_KEY=<other>` for an independent identity or
+`OPENCODE_SANDBOX_PROJECT_IDENTITY=off` for a non-persistent session.
+`OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1` rotates the password and tunnel identity.
 
 Pairing links are single-use and expire (typically after five minutes). The
 pairing state file is mode `0600` and contains only the links and timestamps,
@@ -110,9 +110,9 @@ Serve the sandbox server on the LAN through a host relay (mutually exclusive
 with remote pairing; requires `proxy` mode and the `pasta` backend):
 
 ```sh
-OPENCODE_SANDBOX_LAN=auto opencode-sandbox run "..."
-OPENCODE_SANDBOX_LAN=192.168.1.10:42000 \
-  OPENCODE_SANDBOX_LAN_CORS="http://192.168.1.50:3000" \
+OPENCODE_SANDBOX_PAIRING_LAN=auto opencode-sandbox run "..."
+OPENCODE_SANDBOX_PAIRING_LAN=192.168.1.10:42000 \
+  OPENCODE_SANDBOX_PAIRING_LAN_CORS="http://192.168.1.50:3000" \
   opencode-sandbox run "..."
 ```
 
@@ -123,27 +123,27 @@ writes it to `~/.local/state/opencode-sandbox/pair/<project-key>.json`, plus
 a terminal-scannable QR code to `pair/<project-key>-qr.txt`; no in-sandbox
 `opencode pair` invocation is needed. LAN traffic is plain HTTP
 protected only by the sandbox password (sniffable on the network); the relay
-only forwards to the sandbox port and does not widen egress. `lan: auto` is
+only forwards to the sandbox port and does not widen egress. `pairing.lan: auto` is
 dynamic and never written back to YAML.
 
 ## Configuration
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `OPENCODE_SANDBOX_NET` | `proxy` | Network mode: `proxy`, `offline`, or `host`. |
-| `OPENCODE_SANDBOX_NET_BACKEND` | `auto` | Userspace helper for `proxy` mode: `auto` (require pasta, fail closed), `pasta`, or `slirp4netns` (weaker, opt-in). |
-| `OPENCODE_SANDBOX_ALLOW_HOSTS` | provider list | Space/comma-separated host allowlist; exact hosts and `*.domain`. Empty is a fatal error in `proxy` mode. |
-| `OPENCODE_SANDBOX_KEY` | hash of project path | Override the per-project state key. Must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` and must not be the reserved names `identity`, `proxy` or `pair`. |
-| `OPENCODE_SANDBOX_PORT` | random 42000–49999 | In-sandbox opencode server port (1–65535). With a persistent identity it is claimed on first use and written back to the config file. |
-| `OPENCODE_SANDBOX_REMOTE_PAIR` | off | `1`/`true`/`yes`/`on` enables OpenTunnel remote pairing and auto-pairing links. |
-| `OPENCODE_SANDBOX_IDENTITY` | `project` | Persistence scope: `project`, `shared`, or `off`. Inert unless remote pairing or LAN is enabled. |
-| `OPENCODE_SANDBOX_LAN` | `off` | LAN access: `off`, `auto`, `auto:<port>`, `<ipv4>[:port]`, or `0.0.0.0[:port]`. Requires `proxy` + pasta; mutually exclusive with remote pairing. |
-| `OPENCODE_SANDBOX_LAN_CORS` | _(none)_ | Space/comma-separated HTTP(S) origins allowed for LAN browser clients. |
-| `OPENCODE_SANDBOX_IDENTITY_RESET` | unset | `1` removes the selected scope's password and OpenTunnel identity (forces re-pairing). Env-only. |
-| `OPENCODE_SANDBOX_SECCOMP` | on | `0` disables the extra seccomp filter. |
-| `OPENCODE_SANDBOX_TTY` | `isolated` | Terminal attachment. `isolated` runs the sandboxed command in its own terminal session (bwrap `--new-session`), blocking `TIOCSTI` injection but breaking TUI resize in tmux/terminals; `shared` keeps the TUI in the terminal's session so resizing works and blocks `TIOCSTI` via the seccomp filter instead (fatal with `seccomp: false`). |
-| `OPENCODE_SANDBOX_PASS_ENV` | _(none)_ | Extra env var names to forward (e.g. `"EDITOR, PAGER"`). Secret-like names are rejected. |
-| `OPENCODE_SANDBOX_TUNNEL_IDLE` | `1800` | Seconds without traffic before a proxy tunnel closes. `0` disables the limit. |
+| `OPENCODE_SANDBOX_NETWORK_MODE` | `proxy` | Network mode: `proxy`, `offline`, or `host`. |
+| `OPENCODE_SANDBOX_NETWORK_BACKEND` | `auto` | Userspace helper for `proxy` mode: `auto` (require pasta, fail closed), `pasta`, or `slirp4netns` (weaker, opt-in). |
+| `OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS` | provider list | Space/comma-separated host allowlist; exact hosts and `*.domain`. Empty is a fatal error in `proxy` mode. |
+| `OPENCODE_SANDBOX_PROJECT_KEY` | hash of project path | Override the per-project state key. Must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` and must not be the reserved names `identity`, `proxy` or `pair`. |
+| `OPENCODE_SANDBOX_NETWORK_PORT` | random 42000–49999 | In-sandbox opencode server port (1–65535). With a persistent identity it is claimed on first use and written back to the config file. |
+| `OPENCODE_SANDBOX_PAIRING_REMOTE` | off | `1`/`true`/`yes`/`on` enables OpenTunnel remote pairing and auto-pairing links. |
+| `OPENCODE_SANDBOX_PROJECT_IDENTITY` | `project` | Persistence scope: `project`, `shared`, or `off`. Inert unless remote pairing or LAN is enabled. |
+| `OPENCODE_SANDBOX_PAIRING_LAN` | `off` | LAN access: `off`, `auto`, `auto:<port>`, `<ipv4>[:port]`, or `0.0.0.0[:port]`. Requires `proxy` + pasta; mutually exclusive with remote pairing. |
+| `OPENCODE_SANDBOX_PAIRING_LAN_CORS` | _(none)_ | Space/comma-separated HTTP(S) origins allowed for LAN browser clients. |
+| `OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET` | unset | `1` removes the selected scope's password and OpenTunnel identity (forces re-pairing). Env-only. |
+| `OPENCODE_SANDBOX_RUNTIME_SECCOMP` | on | `0` disables the extra seccomp filter. |
+| `OPENCODE_SANDBOX_RUNTIME_TTY` | `isolated` | Terminal attachment. `isolated` runs the sandboxed command in its own terminal session (bwrap `--new-session`), blocking `TIOCSTI` injection but breaking TUI resize in tmux/terminals; `shared` keeps the TUI in the terminal's session so resizing works and blocks `TIOCSTI` via the seccomp filter instead (fatal with `runtime.seccomp: false`). |
+| `OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV` | _(none)_ | Extra env var names to forward (e.g. `"EDITOR, PAGER"`). Secret-like names are rejected. |
+| `OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE` | `1800` | Seconds without traffic before a proxy tunnel closes. `0` disables the limit. |
 | `SDKMAN_DIR` | `$HOME/.sdkman` | SDKMAN directory; its `var/` is bound writable when present. |
 | `JAVA_HOME` | `$SDKMAN_DIR/candidates/java/current` | Java home added to the sandbox `PATH`. |
 
@@ -164,39 +164,58 @@ bind-mounted read-only into the sandbox (an empty read-only placeholder when it
 is absent): the sandboxed workload can neither modify nor create it, and any
 write-back (the persistent port) happens host-side before the sandbox starts.
 The file is parsed with a small built-in YAML-subset reader (comments, scalars,
-booleans, ints/floats, quoted strings, block/flow lists; no nested mappings,
-anchors or tabs). Unknown keys, wrong types and malformed YAML are fatal.
+booleans, ints/floats, quoted strings, block/flow lists and one level of nested
+mapping; no deeper nesting, anchors or tabs). Unknown groups/keys, wrong types
+and malformed YAML are fatal.
 
 ```yaml
-net: proxy                 # proxy | offline | host
-net_backend: auto          # auto | pasta | slirp4netns
-allow_hosts:               # list or a space/comma-separated string
-  - openrouter.ai
-  - models.dev
-  - "*.opencode.ai"
-key: my-project-key        # optional state-dir key
-port: 42000                # optional, 1-65535
-remote_pair: false         # true | false
-identity: project          # project | shared | off
-lan: off                   # off | auto | <ipv4>[:port] | 0.0.0.0[:port]
-lan_cors: []               # list or comma-separated http(s) origins
-seccomp: true              # false disables the seccomp filter
-pass_env:                  # list or comma-separated string
-  - EDITOR
-  - PAGER
-tunnel_idle: 1800          # seconds; 0 disables
+network:
+  mode: proxy              # proxy | offline | host
+  backend: auto            # auto | pasta | slirp4netns
+  allow_hosts:             # list or a space/comma-separated string
+    - openrouter.ai
+    - models.dev
+    - "*.opencode.ai"
+  port: 42000              # optional, 1-65535
+  tunnel_idle: 1800        # seconds; 0 disables
+
+pairing:
+  remote: false            # true | false
+  lan: off                 # off | auto | <ipv4>[:port] | 0.0.0.0[:port]
+  lan_cors: []             # list or comma-separated http(s) origins
+
+project:
+  key: my-project-key      # optional state-dir key
+  identity: project        # project | shared | off
+
+runtime:
+  seccomp: true            # false disables the seccomp filter
+  tty: isolated            # isolated | shared
+  extra_env:               # list or comma-separated string
+    - EDITOR
+    - PAGER
 ```
 
-Keys map to the env vars above: `net` → `OPENCODE_SANDBOX_NET`,
-`net_backend` → `OPENCODE_SANDBOX_NET_BACKEND`, `allow_hosts` →
-`OPENCODE_SANDBOX_ALLOW_HOSTS`, `key` → `OPENCODE_SANDBOX_KEY`, `port` →
-`OPENCODE_SANDBOX_PORT`, `remote_pair` → `OPENCODE_SANDBOX_REMOTE_PAIR`,
-`identity` → `OPENCODE_SANDBOX_IDENTITY`, `lan` → `OPENCODE_SANDBOX_LAN`,
-`lan_cors` → `OPENCODE_SANDBOX_LAN_CORS`, `seccomp` →
-`OPENCODE_SANDBOX_SECCOMP`, `pass_env` → `OPENCODE_SANDBOX_PASS_ENV`,
-`tunnel_idle` → `OPENCODE_SANDBOX_TUNNEL_IDLE`. `identity_reset` is
-environment-only and is not a YAML key. `identity` and `lan` values are
-case-sensitive and must be lowercase.
+Settings are grouped one level deep and each leaf maps to
+`OPENCODE_SANDBOX_<GROUP>_<LEAF>`: `network.mode` →
+`OPENCODE_SANDBOX_NETWORK_MODE`, `network.backend` →
+`OPENCODE_SANDBOX_NETWORK_BACKEND`, `network.allow_hosts` →
+`OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS`, `network.port` →
+`OPENCODE_SANDBOX_NETWORK_PORT`, `network.tunnel_idle` →
+`OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE`, `pairing.remote` →
+`OPENCODE_SANDBOX_PAIRING_REMOTE`, `pairing.lan` →
+`OPENCODE_SANDBOX_PAIRING_LAN`, `pairing.lan_cors` →
+`OPENCODE_SANDBOX_PAIRING_LAN_CORS`, `project.key` →
+`OPENCODE_SANDBOX_PROJECT_KEY`, `project.identity` →
+`OPENCODE_SANDBOX_PROJECT_IDENTITY`, `runtime.seccomp` →
+`OPENCODE_SANDBOX_RUNTIME_SECCOMP`, `runtime.tty` →
+`OPENCODE_SANDBOX_RUNTIME_TTY`, `runtime.extra_env` →
+`OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV`. `project.identity_reset` is not a YAML
+key: identity reset is environment-only (`OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET`).
+`project.identity` and `pairing.lan` values are case-sensitive and must be lowercase.
+
+Flat (pre-grouping) keys are rejected as unknown; rename them to the grouped
+form above.
 
 See `opencode-sandbox-sample.yaml` in the repository for the full example.
 
@@ -228,20 +247,20 @@ confidentiality boundary:
 - LAN access is plain HTTP with Basic auth: the password and session data are
   sniffable by anyone on the same network, and `0.0.0.0` exposes on every
   interface. The relay forwards only to the fixed sandbox port, so it does not
-  widen egress. Prefer `lan: auto` or an explicit LAN address.
+  widen egress. Prefer `pairing.lan: auto` or an explicit LAN address.
 - Remote pairing publishes the sandbox server on host loopback (still behind
   the sandbox password) so the launcher can request a pairing code. One-time
   pairing links live in `~/.local/state/opencode-sandbox/pair/<key>.json` and
   `pair/<key>-qr.txt` (`0600`, outside the sandbox binds) until they expire.
-- The default `tty: isolated` starts the sandboxed command in its own terminal
+- The default `runtime.tty: isolated` starts the sandboxed command in its own terminal
   session (bwrap `--new-session`), so the kernel blocks `TIOCSTI` keystroke
   injection into your host terminal; the trade-off is that the TUI does not
   receive `SIGWINCH`, so resizing the terminal or a tmux pane renders
-  incorrectly. `tty: shared` shares the terminal's session so resizing works
+  incorrectly. `runtime.tty: shared` shares the terminal's session so resizing works
   (it also lets the sandbox signal the launcher/shell — a same-uid process can
   already `kill(-1)`, so this is not a new boundary); `TIOCSTI` is then blocked
   by the seccomp filter, and `shared` is rejected when that filter is off
-  (`seccomp: false`) or unsupported, so the guard is never silently dropped.
+  (`runtime.seccomp: false`) or unsupported, so the guard is never silently dropped.
   This blocks terminal keystroke *injection* only; the sandbox still controls
   its own terminal output, so it is not a claim that the terminal is safe.
 
