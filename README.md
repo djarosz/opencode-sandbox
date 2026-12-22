@@ -141,6 +141,7 @@ dynamic and never written back to YAML.
 | `OPENCODE_SANDBOX_LAN_CORS` | _(none)_ | Space/comma-separated HTTP(S) origins allowed for LAN browser clients. |
 | `OPENCODE_SANDBOX_IDENTITY_RESET` | unset | `1` removes the selected scope's password and OpenTunnel identity (forces re-pairing). Env-only. |
 | `OPENCODE_SANDBOX_SECCOMP` | on | `0` disables the extra seccomp filter. |
+| `OPENCODE_SANDBOX_TTY` | `isolated` | Terminal attachment. `isolated` runs the sandboxed command in its own terminal session (bwrap `--new-session`), blocking `TIOCSTI` injection but breaking TUI resize in tmux/terminals; `shared` keeps the TUI in the terminal's session so resizing works and blocks `TIOCSTI` via the seccomp filter instead (fatal with `seccomp: false`). |
 | `OPENCODE_SANDBOX_PASS_ENV` | _(none)_ | Extra env var names to forward (e.g. `"EDITOR, PAGER"`). Secret-like names are rejected. |
 | `OPENCODE_SANDBOX_TUNNEL_IDLE` | `1800` | Seconds without traffic before a proxy tunnel closes. `0` disables the limit. |
 | `SDKMAN_DIR` | `$HOME/.sdkman` | SDKMAN directory; its `var/` is bound writable when present. |
@@ -232,6 +233,17 @@ confidentiality boundary:
   the sandbox password) so the launcher can request a pairing code. One-time
   pairing links live in `~/.local/state/opencode-sandbox/pair/<key>.json` and
   `pair/<key>-qr.txt` (`0600`, outside the sandbox binds) until they expire.
+- The default `tty: isolated` starts the sandboxed command in its own terminal
+  session (bwrap `--new-session`), so the kernel blocks `TIOCSTI` keystroke
+  injection into your host terminal; the trade-off is that the TUI does not
+  receive `SIGWINCH`, so resizing the terminal or a tmux pane renders
+  incorrectly. `tty: shared` shares the terminal's session so resizing works
+  (it also lets the sandbox signal the launcher/shell — a same-uid process can
+  already `kill(-1)`, so this is not a new boundary); `TIOCSTI` is then blocked
+  by the seccomp filter, and `shared` is rejected when that filter is off
+  (`seccomp: false`) or unsupported, so the guard is never silently dropped.
+  This blocks terminal keystroke *injection* only; the sandbox still controls
+  its own terminal output, so it is not a claim that the terminal is safe.
 
 The correct default is **fail closed**: if the required network helper is
 missing, the launcher reports a startup failure rather than silently weakening

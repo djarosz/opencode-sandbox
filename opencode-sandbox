@@ -81,6 +81,18 @@ Environment variables:
       keeping the held lock. Environment-only; not a YAML key.
   OPENCODE_SANDBOX_SECCOMP
       Set to "0" to disable the extra seccomp filter (enabled by default).
+  OPENCODE_SANDBOX_TTY
+      Terminal attachment mode:
+        isolated - run the sandboxed command in its own terminal session
+                   (bwrap --new-session). The kernel blocks TIOCSTI keystroke
+                   injection into the host terminal, but the TUI does not
+                   receive SIGWINCH, so resizing the terminal or a tmux pane
+                   renders incorrectly. Default.
+        shared   - keep the sandbox in the terminal's session so the TUI
+                   tracks window resizes. TIOCSTI is blocked by the seccomp
+                   filter instead; if that filter is unavailable
+                   (OPENCODE_SANDBOX_SECCOMP=0 or an unsupported architecture)
+                   the launcher fails closed instead of weakening isolation.
   OPENCODE_SANDBOX_PASS_ENV
       Space- or comma-separated extra environment variable names forwarded
       into the sandbox on top of ENV_PASSTHROUGH (e.g. "EDITOR, PAGER").
@@ -111,8 +123,8 @@ Configuration files:
   it is absent): the sandboxed workload can neither modify nor create it, and
   any write-back (the persistent port) happens host-side before the sandbox
   starts. Keys are net, net_backend, allow_hosts (string or list), key, port,
-  remote_pair (bool), seccomp (bool), pass_env (string or list), tunnel_idle
-  (number), identity (project|shared|off), lan
+  remote_pair (bool), seccomp (bool), tty (isolated|shared), pass_env (string
+  or list), tunnel_idle (number), identity (project|shared|off), lan
   (off|auto|<ipv4>[:port]|0.0.0.0[:port]) and lan_cors (string or list). Real
   OPENCODE_SANDBOX_* environment variables always take precedence over file
   values. Unknown keys, wrong types and malformed YAML are fatal. The file is
@@ -155,7 +167,10 @@ SHARE_DIR at a scratch tree when running untrusted projects.
 
 OPENCODE_SANDBOX_SECCOMP=0 removes syscall filtering (defense in depth); the
 read-only binds still hold because bwrap starts the workload without any
-capabilities, which the E2E suite pins.
+capabilities, which the E2E suite pins. OPENCODE_SANDBOX_TTY=shared drops
+bwrap --new-session so the TUI resizes, and relies on the seccomp filter alone
+to block TIOCSTI terminal injection; the launcher therefore refuses that mode
+when seccomp is disabled.
 
 The slirp4netns proxy backend (see OPENCODE_SANDBOX_NET_BACKEND) is opt-in and
 weaker than pasta: the sandbox reaches host loopback and the internet via NAT,
@@ -231,6 +246,16 @@ REMOTE_PAIR_ALLOW_HOSTS = (
 # identity store, takes no lock and writes no config.
 IDENTITY_SCOPES = ("project", "shared", "off")
 DEFAULT_IDENTITY_SCOPE = "project"
+
+# Terminal attachment (OPENCODE_SANDBOX_TTY). `isolated` (default) runs the
+# sandboxed command in its own terminal session (bwrap --new-session), so the
+# kernel blocks TIOCSTI keystroke injection into the host terminal. `shared`
+# keeps the sandbox in the terminal's session so the TUI receives SIGWINCH and
+# tracks window resizes (tmux splits, GUI terminal resize); TIOCSTI is then
+# blocked by the seccomp filter instead, and refused when that filter is
+# unavailable (OPENCODE_SANDBOX_SECCOMP=0 or an unsupported architecture).
+TTY_MODES = ("isolated", "shared")
+DEFAULT_TTY_MODE = "isolated"
 IDENTITY_DIR_NAME = "identity"
 IDENTITY_STATE_NAME = "service.json"
 IDENTITY_LOCK_NAME = ".lock"
@@ -386,13 +411,12 @@ CONFIG_KEY_ENV: dict[str, str] = {
     "allow_hosts": "OPENCODE_SANDBOX_ALLOW_HOSTS",
     "key": "OPENCODE_SANDBOX_KEY",
     "port": "OPENCODE_SANDBOX_PORT",
-    "remote_pair": "OPENCODE_SANDBOX_REMOTE_PAIR",
+    "pairing": "OPENCODE_SANDBOX_PAIRING",
     "seccomp": "OPENCODE_SANDBOX_SECCOMP",
+    "tty": "OPENCODE_SANDBOX_TTY",
     "pass_env": "OPENCODE_SANDBOX_PASS_ENV",
     "tunnel_idle": "OPENCODE_SANDBOX_TUNNEL_IDLE",
     "identity": "OPENCODE_SANDBOX_IDENTITY",
-    "lan": "OPENCODE_SANDBOX_LAN",
-    "lan_cors": "OPENCODE_SANDBOX_LAN_CORS",
 }
 _YAML_INT_RE = re.compile(r"[+-]?[0-9]+")
 _YAML_FLOAT_RE = re.compile(
@@ -458,6 +482,7 @@ SYSCALLS_X86_64 = {
     "init_module": 175,
     "finit_module": 313,
     "delete_module": 176,
+    "ioctl": 16,
     "socket": 41,
     "clone": 56,
     "clone3": 435,
@@ -505,6 +530,7 @@ SYSCALLS_GENERIC = {
     "init_module": 105,
     "finit_module": 273,
     "delete_module": 106,
+    "ioctl": 29,
     "socket": 198,
     "clone": 220,
     "clone3": 435,
@@ -538,6 +564,11 @@ SECCOMP_RET_ERRNO_EPERM = 0x00050000 | 1
 SECCOMP_RET_ERRNO_ENOSYS = 0x00050000 | 38
 CLONE_NAMESPACE_FLAGS = 0x7E020080  # CLONE_NEW* flags
 SOCK_DOMAIN_ALLOWLIST = (1, 2, 10, 16)  # AF_UNIX, AF_INET, AF_INET6, AF_NETLINK
+# ioctl request (args[1]) that pushes characters into the tty input queue; a
+# sandboxed process could otherwise type into the host terminal and make the
+# user's shell run commands. Denied so `OPENCODE_SANDBOX_TTY=shared` (no
+# --new-session) keeps the anti-injection property.
+TIOCSTI = 0x5412
 
 
 class BpfAssembler:
@@ -617,8 +648,9 @@ def build_seccomp_filter() -> bytes | None:
     asm.jeq(table["clone3"], "enosys")
     asm.jeq(table["clone"], "clone")
     asm.jeq(table["socket"], "socket")
+    asm.jeq(table["ioctl"], "ioctl")
     for name, number in sorted(table.items(), key=lambda item: item[1]):
-        if name in ("clone", "clone3", "socket"):
+        if name in ("clone", "clone3", "socket", "ioctl"):
             continue
         asm.jeq(number, "enosys" if name in ENOSYS_SYSCALLS else "deny")
     asm.ret(SECCOMP_RET_ALLOW)
@@ -642,6 +674,13 @@ def build_seccomp_filter() -> bytes | None:
     asm.and_(0x0F)
     asm.jeq(3, "deny")  # SOCK_RAW
     asm.jeq(10, "deny")  # SOCK_PACKET
+    asm.ja("allow")
+
+    asm.label("ioctl")
+    asm.ld(24)  # args[1] low 32 bits: ioctl request
+    asm.jeq(TIOCSTI, "deny")
+    asm.ja("allow")
+
     asm.label("allow")
     asm.ret(SECCOMP_RET_ALLOW)
     asm.label("deny")
@@ -915,7 +954,7 @@ def _config_file_value(key: str, value: object, source: str) -> str:
     def type_error(expected: str) -> NoReturn:
         die(f"invalid value for {key!r} in {source} (expected {expected})")
 
-    if key in ("net", "net_backend", "key", "identity", "lan"):
+    if key in ("net", "net_backend", "key", "identity", "lan", "tty"):
         if not isinstance(value, str):
             type_error("a string")
         return value
@@ -939,6 +978,35 @@ def _config_file_value(key: str, value: object, source: str) -> str:
         if key == "remote_pair":
             return "true" if value else "false"
         return "1" if value else "0"
+    if key == "pairing":
+        if not isinstance(value, dict):
+            type_error("a mapping")
+        # Handle nested pairing keys: remote_pair, lan, lan_cors
+        pairing_config: dict[str, object] = value
+        # remote_pair is handled separately, but we need to extract it here
+        # along with lan and lan_cors
+        remote_pair_val = pairing_config.get("remote_pair")
+        lan_val = pairing_config.get("lan")
+        lan_cors_val = pairing_config.get("lan_cors")
+        
+        # Build the env vars for each pairing sub-key
+        result_parts: list[str] = []
+        if remote_pair_val is not None:
+            if not isinstance(remote_pair_val, bool):
+                type_error("a boolean (true/false)")  # type: ignore
+            result_parts.append(f"OPENCODE_SANDBOX_REMOTE_PAIR={('true' if remote_pair_val else 'false')}")
+        if lan_val is not None:
+            if not isinstance(lan_val, str):
+                type_error("a string")
+            result_parts.append(f"OPENCODE_SANDBOX_LAN={lan_val}")
+        if lan_cors_val is not None:
+            if isinstance(lan_cors_val, str):
+                result_parts.append(f"OPENCODE_SANDBOX_LAN_CORS={lan_cors_val}")
+            elif isinstance(lan_cors_val, list) and all(isinstance(item, str) for item in lan_cors_val):
+                result_parts.append(f"OPENCODE_SANDBOX_LAN_CORS={' '.join(lan_cors_val)}")
+            else:
+                type_error("a string or list of strings")
+        return "\n".join(result_parts)
     raise AssertionError(f"unhandled config key {key!r}")
 
 
@@ -954,6 +1022,26 @@ def read_sandbox_config_file(path: Path) -> dict[str, str]:
     except YamlSubsetError as exc:
         die(f"invalid config file: {exc}")
     result: dict[str, str] = {}
+    # Handle pairing grouping: extract nested remote_pair, lan, lan_cors
+    pairing_val = parsed.pop("pairing", None)
+    if pairing_val is not None:
+        if not isinstance(pairing_val, dict):
+            die(
+                f"invalid config file: pairing must be a mapping, "
+                f"got {type(pairing_val).__name__}"
+            )
+        # Extract remote_pair
+        if "remote_pair" in pairing_val:
+            result["remote_pair"] = _config_file_value(
+                "remote_pair", pairing_val["remote_pair"], source
+            )
+        # Extract lan
+        if "lan" in pairing_val:
+            result["lan"] = _config_file_value("lan", pairing_val["lan"], source)
+        # Extract lan_cors
+        if "lan_cors" in pairing_val:
+            result["lan_cors"] = _config_file_value("lan_cors", pairing_val["lan_cors"], source)
+    # Process remaining keys
     for key, value in parsed.items():
         if key not in CONFIG_KEY_ENV:
             die(
@@ -1036,6 +1124,17 @@ def selected_identity_scope() -> str:
 def identity_reset_requested() -> bool:
     """True when OPENCODE_SANDBOX_IDENTITY_RESET=1 (env-only, no YAML key)."""
     return os.environ.get("OPENCODE_SANDBOX_IDENTITY_RESET") == "1"
+
+
+def selected_tty_mode() -> str:
+    """Terminal attachment: ``isolated`` (default) or ``shared``."""
+    raw = os.environ.get("OPENCODE_SANDBOX_TTY", DEFAULT_TTY_MODE)
+    if raw not in TTY_MODES:
+        die(
+            f"invalid OPENCODE_SANDBOX_TTY: {raw!r} "
+            f"(expected {'|'.join(TTY_MODES)})"
+        )
+    return raw
 
 
 @dataclass(frozen=True)
@@ -3711,6 +3810,8 @@ def main() -> int:
     if net_mode not in {"proxy", "offline", "host"}:
         die(f"invalid OPENCODE_SANDBOX_NET: {net_mode} (proxy|offline|host)")
 
+    tty_mode = selected_tty_mode()
+
     allow_hosts = split_patterns(
         os.environ.get("OPENCODE_SANDBOX_ALLOW_HOSTS", DEFAULT_ALLOW_HOSTS)
     )
@@ -4339,6 +4440,14 @@ def main() -> int:
             seccomp_fd = seccomp_file.fileno()
             seccomp_args = ["--seccomp", str(seccomp_fd)]
             pass_fds.append(seccomp_fd)
+        elif tty_mode == "shared":
+            # `shared` drops --new-session, so the seccomp filter is the only
+            # thing blocking TIOCSTI keystroke injection into the host terminal.
+            # Fail closed rather than silently weakening isolation.
+            die(
+                "OPENCODE_SANDBOX_TTY=shared needs the seccomp filter to block "
+                "TIOCSTI (ioctl); enable seccomp or use tty=isolated"
+            )
 
         env_args = [
             "--clearenv",
@@ -4422,7 +4531,11 @@ def main() -> int:
             "--unshare-uts",
             "--unshare-pid",
             "--die-with-parent",
-            "--new-session",
+            # `isolated` (default) starts the sandboxed command in its own
+            # terminal session, so the kernel blocks TIOCSTI injection into the
+            # host tty; `shared` keeps it in the terminal's session so the TUI
+            # receives SIGWINCH and resizes (TIOCSTI is blocked by seccomp then).
+            *(["--new-session"] if tty_mode == "isolated" else []),
             *command,
         ]
         if pair_available:

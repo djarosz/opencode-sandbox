@@ -482,6 +482,7 @@ class SeccompFilterTest(unittest.TestCase):
             (10, 2): allow,  # AF_INET6, SOCK_DGRAM
             (16, 2): allow,  # AF_NETLINK, SOCK_DGRAM
             (2, 0x801): allow,  # SOCK_STREAM | SOCK_NONBLOCK
+            (2, 0x5412): allow,  # not RAW/PACKET; must not fall into the ioctl arm
             (17, 1): eperm,  # AF_PACKET
             (2, 3): eperm,  # SOCK_RAW
             (2, 10): eperm,  # SOCK_PACKET
@@ -514,6 +515,24 @@ class SeccompFilterTest(unittest.TestCase):
         self.assertEqual(
             self.evaluate(clone_nr, args=(0x10000000 | 17,)), eperm
         )
+
+    def test_semantic_ioctl_blocks_only_tiocsti(self) -> None:
+        ioctl_nr = self.syscall("ioctl")
+        allow = sandbox.SECCOMP_RET_ALLOW
+        eperm = sandbox.SECCOMP_RET_ERRNO_EPERM
+        # unknown/benign requests stay allowed so the TUI keeps working.
+        self.assertEqual(self.evaluate(ioctl_nr), allow)
+        self.assertEqual(self.evaluate(ioctl_nr, args=(0, 0)), allow)
+        self.assertEqual(self.evaluate(ioctl_nr, args=(0, 0x5413)), allow)  # TIOCGWINSZ
+        # TIOCSTI (terminal injection) is denied.
+        self.assertEqual(
+            self.evaluate(ioctl_nr, args=(0, sandbox.TIOCSTI)), eperm
+        )
+        self.assertEqual(sandbox.TIOCSTI, 0x5412)
+
+    def test_ioctl_is_in_both_syscall_tables(self) -> None:
+        self.assertIn("ioctl", sandbox.SYSCALLS_X86_64)
+        self.assertIn("ioctl", sandbox.SYSCALLS_GENERIC)
 
     def test_filter_is_deterministic(self) -> None:
         self.assertEqual(self.data, sandbox.build_seccomp_filter())
@@ -1789,6 +1808,7 @@ class SandboxConfigTest(unittest.TestCase):
                 "key: other\n"
                 "remote_pair: true\n"
                 "seccomp: false\n"
+                "tty: shared\n"
                 "pass_env: EDITOR\n"
                 "identity: shared\n"
                 "lan: auto\n"
@@ -1803,6 +1823,7 @@ class SandboxConfigTest(unittest.TestCase):
                     "key": "other",
                     "remote_pair": "true",
                     "seccomp": "0",
+                    "tty": "shared",
                     "pass_env": "EDITOR",
                     "identity": "shared",
                     "lan": "auto",
@@ -2189,6 +2210,19 @@ class BwrapArgvTest(unittest.TestCase):
                 self.assertIn(flag, args)
         self.assertIn(str(self.project), args)
         self.assertIn(str(self.home / ".config/opencode"), args)
+
+    def test_isolated_tty_is_the_default(self) -> None:
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--new-session", self.argv())
+
+    def test_shared_tty_omits_new_session(self) -> None:
+        result = self.run_script({"OPENCODE_SANDBOX_TTY": "shared"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--new-session", self.argv())
+        # shared relies on the seccomp filter for the TIOCSTI guard; a
+        # regression that dropped --seccomp must fail here.
+        self.assertIn("--seccomp", self.argv())
 
     def config_binds(self, args: list[str]) -> list[list[str]]:
         config = str(self.home / ".config/opencode")
@@ -2910,6 +2944,18 @@ class CliBehaviourTest(unittest.TestCase):
         result = self.run_script(env={"OPENCODE_SANDBOX_NET": "bogus"})
         self.assert_dies(result, "invalid OPENCODE_SANDBOX_NET: bogus")
 
+    def test_invalid_tty_mode(self) -> None:
+        result = self.run_script(env={"OPENCODE_SANDBOX_TTY": "bogus"})
+        self.assert_dies(result, "invalid OPENCODE_SANDBOX_TTY: 'bogus'")
+
+    def test_shared_tty_without_seccomp_fails_closed(self) -> None:
+        result = self.run_offline_with_stub(
+            {"OPENCODE_SANDBOX_TTY": "shared", "OPENCODE_SANDBOX_SECCOMP": "0"}
+        )
+        self.assert_dies(
+            result, "OPENCODE_SANDBOX_TTY=shared needs the seccomp filter"
+        )
+
     def test_remote_pair_warning_is_printed(self) -> None:
         result = self.run_offline_with_stub({"OPENCODE_SANDBOX_REMOTE_PAIR": "true"})
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -3384,6 +3430,54 @@ class IdentityConfigTest(unittest.TestCase):
                     os.environ, {"OPENCODE_SANDBOX_IDENTITY_RESET": value}, clear=True
                 ):
                     self.assertIs(sandbox.identity_reset_requested(), expected)
+
+
+class TtyConfigTest(unittest.TestCase):
+    def test_tty_mode_default_and_values(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(sandbox.selected_tty_mode(), "isolated")
+        for value in sandbox.TTY_MODES:
+            with self.subTest(value=value):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_TTY": value}, clear=True
+                ):
+                    self.assertEqual(sandbox.selected_tty_mode(), value)
+
+    def test_unknown_tty_mode_is_rejected(self) -> None:
+        for value in ("", "SHARED", "new-session", " shared", "isolated "):
+            with self.subTest(value=value):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_TTY": value}, clear=True
+                ):
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.selected_tty_mode()
+                    self.assertIn(
+                        "invalid OPENCODE_SANDBOX_TTY", stderr.getvalue()
+                    )
+
+    def test_tty_mode_from_yaml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            project = root / "project"
+            project.mkdir()
+            project_config = project / "opencode-sandbox.yaml"
+            project_config.write_text("tty: shared\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                sandbox.apply_sandbox_config(project, home)
+                self.assertEqual(
+                    sandbox.os.environ["OPENCODE_SANDBOX_TTY"], "shared"
+                )
+            # An explicit env var wins over the file value.
+            with mock.patch.dict(
+                os.environ, {"OPENCODE_SANDBOX_TTY": "isolated"}, clear=True
+            ):
+                sandbox.apply_sandbox_config(project, home)
+                self.assertEqual(
+                    sandbox.os.environ["OPENCODE_SANDBOX_TTY"], "isolated"
+                )
 
 
 class LanSpecTest(unittest.TestCase):
