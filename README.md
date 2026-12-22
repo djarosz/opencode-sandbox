@@ -251,6 +251,18 @@ isolation.
 
 ## Testing
 
+Create a local developer virtualenv (gitignored) with the reviewer tooling used by
+the `python-reviewer` and `security-reviewer` agents:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements-dev.txt
+```
+
+If `.venv/` exists, use its interpreter (activate it or call `.venv/bin/python`)
+for the commands below.
+
 ```sh
 # Fast unit + behavioural tests (no sandbox needed)
 python3 -m unittest discover -s tests

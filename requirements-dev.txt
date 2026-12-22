@@ -1,0 +1,7 @@
+# Developer tooling for OpenCode reviewer agents (python-reviewer, security-reviewer).
+# Install: python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements-dev.txt
+ruff
+mypy
+bandit
+pip-audit
+semgrep

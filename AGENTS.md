@@ -15,6 +15,7 @@ leave the changes in the working tree.
 - `opencode-sandbox` — the whole launcher (~3850 lines, executable, extensions-less module).
 - `opencode-sandbox-sample.yaml` — full example config; keep in sync when supported parameters change (pinned by a test).
 - `tests/test_opencode_sandbox.py` — the only test file (`unittest`).
+- `requirements-dev.txt` — pip-installable tools used by the OpenCode reviewer agents (`ruff`, `mypy`, `bandit`, `pip-audit`, `semgrep`); install into `.venv`.
 - `README.md` — landing page: overview, usage, env table, security model.
 - `LICENSE` — MIT (Copyright (c) 2026 Dawid Jarosz).
 No CI, Makefile, or packaging files. Keep it that way unless asked; keep `README.md`, the module docstring, and this file in sync.
@@ -22,6 +23,7 @@ No CI, Makefile, or packaging files. Keep it that way unless asked; keep `README
 ## Tests
 Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
 `README.md` → Testing. Baseline: 324 tests, 23 E2E skipped (24 when run as root), ~24s. Keep green.
+If a repo-local `.venv/` exists (see `README.md` → Testing), use it as the Python environment (`.venv/bin/python`, or activate it) instead of the system `python3`.
 
 ## Architecture map (by region, line refs drift; re-grep names)
 - Constants / env schema: top block (`DEFAULT_ALLOW_HOSTS`, `BLOCKED_NETWORKS`, `ENV_PASSTHROUGH`, `RESERVED_ENV`, `KEY_PATTERN`, `SENSITIVE_ENV_PATTERN`); env is parsed in `main()`.
