@@ -411,12 +411,14 @@ CONFIG_KEY_ENV: dict[str, str] = {
     "allow_hosts": "OPENCODE_SANDBOX_ALLOW_HOSTS",
     "key": "OPENCODE_SANDBOX_KEY",
     "port": "OPENCODE_SANDBOX_PORT",
-    "pairing": "OPENCODE_SANDBOX_PAIRING",
+    "remote_pair": "OPENCODE_SANDBOX_REMOTE_PAIR",
     "seccomp": "OPENCODE_SANDBOX_SECCOMP",
     "tty": "OPENCODE_SANDBOX_TTY",
     "pass_env": "OPENCODE_SANDBOX_PASS_ENV",
     "tunnel_idle": "OPENCODE_SANDBOX_TUNNEL_IDLE",
     "identity": "OPENCODE_SANDBOX_IDENTITY",
+    "lan": "OPENCODE_SANDBOX_LAN",
+    "lan_cors": "OPENCODE_SANDBOX_LAN_CORS",
 }
 _YAML_INT_RE = re.compile(r"[+-]?[0-9]+")
 _YAML_FLOAT_RE = re.compile(
@@ -978,35 +980,6 @@ def _config_file_value(key: str, value: object, source: str) -> str:
         if key == "remote_pair":
             return "true" if value else "false"
         return "1" if value else "0"
-    if key == "pairing":
-        if not isinstance(value, dict):
-            type_error("a mapping")
-        # Handle nested pairing keys: remote_pair, lan, lan_cors
-        pairing_config: dict[str, object] = value
-        # remote_pair is handled separately, but we need to extract it here
-        # along with lan and lan_cors
-        remote_pair_val = pairing_config.get("remote_pair")
-        lan_val = pairing_config.get("lan")
-        lan_cors_val = pairing_config.get("lan_cors")
-        
-        # Build the env vars for each pairing sub-key
-        result_parts: list[str] = []
-        if remote_pair_val is not None:
-            if not isinstance(remote_pair_val, bool):
-                type_error("a boolean (true/false)")  # type: ignore
-            result_parts.append(f"OPENCODE_SANDBOX_REMOTE_PAIR={('true' if remote_pair_val else 'false')}")
-        if lan_val is not None:
-            if not isinstance(lan_val, str):
-                type_error("a string")
-            result_parts.append(f"OPENCODE_SANDBOX_LAN={lan_val}")
-        if lan_cors_val is not None:
-            if isinstance(lan_cors_val, str):
-                result_parts.append(f"OPENCODE_SANDBOX_LAN_CORS={lan_cors_val}")
-            elif isinstance(lan_cors_val, list) and all(isinstance(item, str) for item in lan_cors_val):
-                result_parts.append(f"OPENCODE_SANDBOX_LAN_CORS={' '.join(lan_cors_val)}")
-            else:
-                type_error("a string or list of strings")
-        return "\n".join(result_parts)
     raise AssertionError(f"unhandled config key {key!r}")
 
 
@@ -1022,26 +995,6 @@ def read_sandbox_config_file(path: Path) -> dict[str, str]:
     except YamlSubsetError as exc:
         die(f"invalid config file: {exc}")
     result: dict[str, str] = {}
-    # Handle pairing grouping: extract nested remote_pair, lan, lan_cors
-    pairing_val = parsed.pop("pairing", None)
-    if pairing_val is not None:
-        if not isinstance(pairing_val, dict):
-            die(
-                f"invalid config file: pairing must be a mapping, "
-                f"got {type(pairing_val).__name__}"
-            )
-        # Extract remote_pair
-        if "remote_pair" in pairing_val:
-            result["remote_pair"] = _config_file_value(
-                "remote_pair", pairing_val["remote_pair"], source
-            )
-        # Extract lan
-        if "lan" in pairing_val:
-            result["lan"] = _config_file_value("lan", pairing_val["lan"], source)
-        # Extract lan_cors
-        if "lan_cors" in pairing_val:
-            result["lan_cors"] = _config_file_value("lan_cors", pairing_val["lan_cors"], source)
-    # Process remaining keys
     for key, value in parsed.items():
         if key not in CONFIG_KEY_ENV:
             die(
