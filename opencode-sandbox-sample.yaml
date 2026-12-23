@@ -95,6 +95,16 @@ network:
   #   Env:     OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE
   tunnel_idle: 1800
 
+  # Concurrent CONNECT tunnel cap in the host proxy. A tunnel is one outbound
+  # connection of the sandboxed process, counted from accept until both
+  # directions close (idle/write-stall timeout or EOF). Over-limit clients get
+  # 503. 0 disables the cap (a local client can then hold unbounded proxy
+  # resources for the whole run).
+  #   Values:  non-negative integer
+  #   Default: 64
+  #   Env:     OPENCODE_SANDBOX_NETWORK_MAX_TUNNELS
+  max_tunnels: 64
+
 # =============================================================================
 # pairing - opt-in remote and LAN endpoints (mutually exclusive)
 # =============================================================================
@@ -180,9 +190,9 @@ pairing:
 # =============================================================================
 project:
   # Per-project state directory key (single path component; no separators or
-  # "..") under ~/.local/state/opencode-sandbox/projects/.
-  #   Values:  string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}; `identity`,
-  #            `proxy`, `pair`, `projects` and `tls` are reserved
+  # "..") under ~/.local/state/opencode-sandbox/project/.
+  #   Values:  string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}; `project` and
+  #            `shared` are reserved
   #   Default: <basename>-<first 16 hex chars of sha256(project path)>, with
   #            the basename normalized to [A-Za-z0-9._-] and capped at 47 chars
   #   Env:     OPENCODE_SANDBOX_PROJECT_KEY

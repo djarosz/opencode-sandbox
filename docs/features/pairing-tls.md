@@ -127,9 +127,9 @@ Generate a self-signed certificate:
 
 | `project.identity` | Generated TLS directory |
 | --- | --- |
-| `project` (default) | `~/.local/state/opencode-sandbox/projects/<project.key>/tls/` |
-| `shared` | `~/.local/state/opencode-sandbox/tls/` |
-| `off` | treat as project scope: `~/.local/state/opencode-sandbox/projects/<project.key>/tls/` |
+| `project` (default) | `~/.local/state/opencode-sandbox/project/<project.key>/tls/` |
+| `shared` | `~/.local/state/opencode-sandbox/shared/tls/` |
+| `off` | treat as project scope: `~/.local/state/opencode-sandbox/project/<project.key>/tls/` |
 
 Generated files are host-only and never bind-mounted into the sandbox.
 
@@ -195,6 +195,8 @@ Unify project-scoped state under a `projects/` parent:
 
 - Old: `~/.local/state/opencode-sandbox/<project.key>/...`
 - New: `~/.local/state/opencode-sandbox/projects/<project.key>/...`
+- Superseded by `docs/features/state-layout.md`
+  (`project/<project.key>/...`); this section is kept for historical context.
 
 Update all project-state references:
 
@@ -209,6 +211,10 @@ Reserved top-level names under `SANDBOX_ROOT` must include `projects` and `tls`
 (alongside `identity`, `pair`, `proxy`). Old flat per-project directories from earlier versions are ignored and left
 untouched; the user cleans them up manually. The launcher creates and uses only
 the new `projects/<project.key>` path.
+
+> Superseded: reserved names are now exactly `project` and `shared`, and the
+> layout is `project/<project.key>/{state,identity,tls,proxy}` +
+> `shared/{identity,tls}` — see `docs/features/state-layout.md`.
 
 ---
 
@@ -246,6 +252,7 @@ the new `projects/<project.key>` path.
   plain HTTP still works in `mode=off`.
 - Project state moves to `projects/<project.key>`; reserved keys include
   `projects` and `tls`; update existing path assertions and baseline count.
+  (Later superseded by `docs/features/state-layout.md`.)
 - `~` expansion and relative `cert`/`key` paths.
 
 ---

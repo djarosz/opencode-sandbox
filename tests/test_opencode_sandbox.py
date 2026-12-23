@@ -482,9 +482,8 @@ class ProjectKeyTest(unittest.TestCase):
             "-leading",
             "a" * 65,
             "",
-            "identity",
-            "proxy",
-            "pair",
+            "project",
+            "shared",
         ):
             with self.subTest(key=key):
                 with mock.patch.dict(
@@ -861,6 +860,46 @@ class TunnelIdleTimeoutTest(unittest.TestCase):
                     "127.0.0.1", 0, ("openrouter.ai",), Path(tmp) / "log"
                 )
         self.assertEqual(proxy.idle_timeout, 42.0)
+
+
+class MaxTunnelsTest(unittest.TestCase):
+    def test_default_and_explicit_values(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENCODE_SANDBOX_NETWORK_MAX_TUNNELS", None)
+            self.assertEqual(sandbox.max_tunnels(), sandbox.MAX_TUNNELS)
+        for raw, expected in (("1", 1), ("0", 0), ("64", 64)):
+            with self.subTest(raw=raw):
+                with mock.patch.dict(
+                    os.environ,
+                    {"OPENCODE_SANDBOX_NETWORK_MAX_TUNNELS": raw},
+                    clear=False,
+                ):
+                    self.assertEqual(sandbox.max_tunnels(), expected)
+
+    def test_invalid_values_are_rejected(self) -> None:
+        for raw in ("abc", "-1", "", "1.5", "nan"):
+            with self.subTest(raw=raw):
+                with mock.patch.dict(
+                    os.environ,
+                    {"OPENCODE_SANDBOX_NETWORK_MAX_TUNNELS": raw},
+                    clear=False,
+                ):
+                    with redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit):
+                            sandbox.max_tunnels()
+
+    def test_proxy_uses_configured_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {"OPENCODE_SANDBOX_NETWORK_MAX_TUNNELS": "3"},
+                clear=False,
+            ):
+                proxy = sandbox.SandboxProxy(
+                    "127.0.0.1", 0, ("openrouter.ai",), Path(tmp) / "log"
+                )
+        self.assertEqual(proxy.max_tunnels, 3)
+        self.assertEqual(sandbox.MAX_TUNNELS, 64)
 
 
 class WriteSdkShimTest(unittest.TestCase):
@@ -1952,6 +1991,7 @@ class SandboxConfigTest(unittest.TestCase):
             '    - "*.opencode.ai"\n'
             "  port: 42000\n"
             "  tunnel_idle: 0.5\n"
+            "  max_tunnels: 16\n"
             "runtime:\n"
             '  extra_env: [EDITOR, "PAGER"]\n'
             "  seccomp: false\n"
@@ -2003,7 +2043,8 @@ class SandboxConfigTest(unittest.TestCase):
                 project / "opencode-sandbox.yaml",
                 "network:\n"
                 "  port: 43000\n"
-                "  tunnel_idle: 120\n",
+                "  tunnel_idle: 120\n"
+                "  max_tunnels: 8\n",
             )
             self.assertEqual(
                 sandbox.load_sandbox_config(project, home),
@@ -2011,6 +2052,7 @@ class SandboxConfigTest(unittest.TestCase):
                     "network.mode": "offline",
                     "network.port": "43000",
                     "network.tunnel_idle": "120",
+                    "network.max_tunnels": "8",
                 },
             )
             with mock.patch.dict(
@@ -2021,6 +2063,9 @@ class SandboxConfigTest(unittest.TestCase):
                 self.assertEqual(sandbox.os.environ["OPENCODE_SANDBOX_NETWORK_PORT"], "43000")
                 self.assertEqual(
                     sandbox.os.environ["OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE"], "120"
+                )
+                self.assertEqual(
+                    sandbox.os.environ["OPENCODE_SANDBOX_NETWORK_MAX_TUNNELS"], "8"
                 )
 
     def test_project_config_allows_isolation_keys(self) -> None:
@@ -2278,6 +2323,7 @@ class SandboxConfigTest(unittest.TestCase):
             "network: 5\n": "invalid config group 'network'",
             "project:\n  identity_reset: 1\n": "unknown config key 'project.identity_reset'",
             'network:\n  port: "42000"\n': "invalid value for 'network.port'",
+            "network:\n  max_tunnels: [8]\n": "invalid value for 'network.max_tunnels'",
             "pairing:\n  remote: true\n": "unknown config key 'pairing.remote'",
             "pairing:\n  lan: auto\n": "unknown config key 'pairing.lan'",
             "pairing:\n  mode: 1\n": "invalid value for 'pairing.mode'",
@@ -2990,27 +3036,38 @@ class SandboxProxyTest(unittest.TestCase):
 
     def test_tunnel_slots_are_limited(self) -> None:
         proxy, _log = self.start_proxy()
-        with mock.patch.object(sandbox, "MAX_TUNNELS", 2):
+        proxy.max_tunnels = 2
+        self.assertTrue(proxy._reserve_tunnel())
+        self.assertTrue(proxy._reserve_tunnel())
+        self.assertFalse(proxy._reserve_tunnel())
+        self.assertEqual(proxy._active_tunnels, 2)
+        proxy._release_tunnel()
+        self.assertEqual(proxy._active_tunnels, 1)
+        self.assertTrue(proxy._reserve_tunnel())
+        proxy._release_tunnel()
+        proxy._release_tunnel()
+        proxy._release_tunnel()  # extra release must not go negative
+        self.assertEqual(proxy._active_tunnels, 0)
+
+    def test_zero_cap_means_unlimited(self) -> None:
+        proxy, _log = self.start_proxy()
+        proxy.max_tunnels = 0
+        for _ in range(5):
             self.assertTrue(proxy._reserve_tunnel())
-            self.assertTrue(proxy._reserve_tunnel())
-            self.assertFalse(proxy._reserve_tunnel())
-            self.assertEqual(proxy._active_tunnels, 2)
-            proxy._release_tunnel()
-            self.assertEqual(proxy._active_tunnels, 1)
-            self.assertTrue(proxy._reserve_tunnel())
-            proxy._release_tunnel()
-            proxy._release_tunnel()
-            proxy._release_tunnel()  # extra release must not go negative
-            self.assertEqual(proxy._active_tunnels, 0)
+        self.assertEqual(proxy._active_tunnels, 5)
 
     def test_over_limit_clients_get_503(self) -> None:
         proxy, log_path = self.start_proxy()
-        with mock.patch.object(sandbox, "MAX_TUNNELS", 0):
-            response = exchange(
-                proxy.port, b"CONNECT openrouter.ai:443 HTTP/1.1\r\n\r\n"
-            )
+        # Simulate a full proxy without holding a real connection open.
+        proxy.max_tunnels = 1
+        proxy._active_tunnels = 1
+        response = exchange(
+            proxy.port, b"CONNECT openrouter.ai:443 HTTP/1.1\r\n\r\n"
+        )
         self.assertIn(b"503 Service Unavailable", response)
-        self.assertIn("DENY too many tunnels", log_path.read_text(encoding="utf-8"))
+        self.assertIn(
+            "DENY too many tunnels (limit 1)", log_path.read_text(encoding="utf-8")
+        )
 
 
 class _HandshakeReader:
@@ -3329,7 +3386,7 @@ class CliBehaviourTest(unittest.TestCase):
     def test_stale_shared_service_config_is_removed(self) -> None:
         state = (
             self.home
-            / ".local/state/opencode-sandbox/projects/deadbeefdeadbeef"
+            / ".local/state/opencode-sandbox/project/deadbeefdeadbeef/state"
         )
         state.mkdir(parents=True)
         legacy = state / "service-config.json"
@@ -3347,7 +3404,7 @@ class CliBehaviourTest(unittest.TestCase):
     def test_stale_net_sync_file_is_removed(self) -> None:
         state = (
             self.home
-            / ".local/state/opencode-sandbox/projects/cafebabecafebabe"
+            / ".local/state/opencode-sandbox/project/cafebabecafebabe/state"
         )
         state.mkdir(parents=True)
         stale = state / ".net-sync-123-456"
@@ -3548,7 +3605,7 @@ class CliBehaviourTest(unittest.TestCase):
         self.assertFalse((self.home / ".local/escaped").exists())
 
     def test_key_cannot_collide_with_launcher_directories(self) -> None:
-        for key in ("identity", "proxy", "pair", "projects", "tls"):
+        for key in ("project", "shared"):
             with self.subTest(key=key):
                 result = self.run_script(
                     env={
@@ -3568,18 +3625,18 @@ class CliBehaviourTest(unittest.TestCase):
         )
         state = (
             self.home
-            / ".local/state/opencode-sandbox/projects/private-key"
+            / ".local/state/opencode-sandbox/project/private-key/state"
         )
         self.assertTrue(state.is_dir())
         self.assertEqual(state.stat().st_mode & 0o777, 0o700)
         self.assertEqual(
             (self.home / ".local/state/opencode-sandbox").stat().st_mode & 0o777, 0o700
         )
-        self.assertEqual(
-            (self.home / ".local/state/opencode-sandbox/projects").stat().st_mode
-            & 0o777,
-            0o700,
-        )
+        for private_dir in (
+            self.home / ".local/state/opencode-sandbox/project",
+            self.home / ".local/state/opencode-sandbox/project/private-key",
+        ):
+            self.assertEqual(private_dir.stat().st_mode & 0o777, 0o700)
 
     def test_creates_expected_state_directories(self) -> None:
         self.run_script(env={"OPENCODE_SANDBOX_NETWORK_MODE": "offline"})
@@ -3602,13 +3659,13 @@ class CliBehaviourTest(unittest.TestCase):
         self.assertTrue(
             (
                 self.home
-                / ".local/state/opencode-sandbox/projects/my-project-key"
+                / ".local/state/opencode-sandbox/project/my-project-key/state"
             ).is_dir()
         )
 
     def test_default_key_is_derived_from_project_path(self) -> None:
         self.run_script(env={"OPENCODE_SANDBOX_NETWORK_MODE": "offline"})
-        root = self.home / ".local/state/opencode-sandbox/projects"
+        root = self.home / ".local/state/opencode-sandbox/project"
         entries = [entry for entry in root.iterdir() if entry.is_dir()]
         self.assertEqual(len(entries), 1, entries)
         self.assertRegex(
@@ -3700,22 +3757,43 @@ class CliBehaviourTest(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertFalse((self.root / "argv.txt").exists())
 
-    def test_old_flat_project_state_dir_is_left_untouched(self) -> None:
-        old = self.home / ".local/state/opencode-sandbox/legacy-key"
-        old.mkdir(parents=True)
-        marker = old / "service-config.json"
-        marker.write_text("{}", encoding="utf-8")
+    def test_old_project_state_dirs_are_left_untouched(self) -> None:
+        root = self.home / ".local/state/opencode-sandbox"
+        # v1 flat layout: SANDBOX_ROOT/<key>.
+        flat = root / "legacy-key"
+        flat.mkdir(parents=True)
+        flat_marker = flat / "service-config.json"
+        flat_marker.write_text("{}", encoding="utf-8")
+        # Interim layout: SANDBOX_ROOT/projects/<key>.
+        interim = root / "projects/legacy-key"
+        interim.mkdir(parents=True)
+        interim_marker = interim / "service-config.json"
+        interim_marker.write_text("{}", encoding="utf-8")
         result = self.run_offline_with_stub(
             {"OPENCODE_SANDBOX_PROJECT_KEY": "legacy-key"}
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(marker.exists())
-        self.assertTrue(
-            (
-                self.home
-                / ".local/state/opencode-sandbox/projects/legacy-key"
-            ).is_dir()
+        self.assertTrue(flat_marker.exists())
+        self.assertTrue(interim_marker.exists())
+        self.assertTrue((root / "project/legacy-key/state").is_dir())
+
+    def test_project_layout_matches_spec(self) -> None:
+        root = self.home / ".local/state/opencode-sandbox"
+        result = self.run_offline_with_stub(
+            {"OPENCODE_SANDBOX_PROJECT_KEY": "layout"}
         )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        instance = root / "project/layout"
+        self.assertTrue((instance / "state").is_dir())
+        for name in ("identity", "tls", "proxy"):
+            with self.subTest(name=name):
+                self.assertFalse((instance / name).exists())
+        # Nothing is created at the SANDBOX_ROOT level for a default run.
+        for name in ("identity", "pair", "proxy", "tls", "projects", "shared"):
+            with self.subTest(name=name):
+                self.assertFalse((root / name).exists())
+        # Without pairing no identity directory exists for the instance.
+        self.assertFalse((instance / "identity").exists())
 
     def test_tls_settings_ignored_outside_lan_mode(self) -> None:
         result = self.run_offline_with_stub(
@@ -3775,7 +3853,9 @@ class CliBehaviourTest(unittest.TestCase):
         )
         self.assert_dies(result, "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR")
         self.assertIn("not bindable", result.stderr)
-        self.assertFalse((self.home / ".local/state/opencode-sandbox/identity").exists())
+        self.assertFalse(
+            (self.home / ".local/state/opencode-sandbox/project").exists()
+        )
 
     def test_unknown_identity_scope_is_rejected(self) -> None:
         result = self.run_script(
@@ -3852,13 +3932,31 @@ class LanRunWiringTest(unittest.TestCase):
         self.assertNotIn("hostname", data)
         args = self.argv_file.read_text(encoding="utf-8").splitlines()
         self.assertIn("--unshare-net", args)
-        identity = self.home / ".local/state/opencode-sandbox/identity/project-lan-key"
+        identity = self.home / ".local/state/opencode-sandbox/project/lan-key/identity"
         self.assertEqual(identity.stat().st_mode & 0o777, 0o700)
         state = json.loads((identity / "service.json").read_text(encoding="utf-8"))
         self.assertEqual(state["password"], data["password"])
         self.assertRegex(data["password"], r"^[0-9a-f]{64}$")
         # The explicit env port must not be claimed into the project file.
         self.assertFalse((self.project / "opencode-sandbox.yaml").exists())
+
+    def test_proxy_and_relay_logs_live_under_project_dir(self) -> None:
+        port = self.free_port()
+        result = self.run_lan(
+            {
+                "OPENCODE_SANDBOX_PROJECT_KEY": "lan-logs",
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        proxy_dir = (
+            self.home / ".local/state/opencode-sandbox/project/lan-logs/proxy"
+        )
+        self.assertTrue((proxy_dir / "proxy.log").is_file())
+        self.assertTrue((proxy_dir / "lan.log").is_file())
+        self.assertFalse(
+            (self.home / ".local/state/opencode-sandbox/proxy").exists()
+        )
 
     def test_invalid_env_port_is_rejected(self) -> None:
         result = subprocess.run(
@@ -3953,11 +4051,12 @@ class LanRunWiringTest(unittest.TestCase):
         self.assertFalse(self.argv_file.exists())
 
     @unittest.skipUnless(openssl_path(), "openssl not installed")
-    def test_lan_tls_on_reports_https_and_masks_tls_dir(self) -> None:
+    def test_lan_tls_on_reports_https_and_keeps_cert_host_side(self) -> None:
         cert, key = make_openssl_cert(self.root / "certs")
         port = self.free_port()
         result = self.run_lan(
             {
+                "OPENCODE_SANDBOX_PROJECT_KEY": "lan-tls-on",
                 "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
                 "OPENCODE_SANDBOX_PAIRING_TLS_MODE": "on",
                 "OPENCODE_SANDBOX_PAIRING_TLS_CERT": str(cert),
@@ -3967,12 +4066,11 @@ class LanRunWiringTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"LAN: https://127.0.0.1:{port}", result.stderr)
         args = self.argv_file.read_text(encoding="utf-8").splitlines()
-        self.assertIn("--tmpfs", args)
-        self.assertIn(
-            str(self.home / ".local/state/opencode/tls"), args
-        )
         self.assertNotIn(str(cert), args)
         self.assertNotIn(str(key), args)
+        # The TLS directory is a sibling of the state bind, never inside it.
+        tls_dir = self.home / ".local/state/opencode-sandbox/project/lan-tls-on/tls"
+        self.assertNotIn(str(tls_dir), args)
 
     @unittest.skipUnless(openssl_path(), "openssl not installed")
     def test_lan_tls_generate_creates_host_only_pair(self) -> None:
@@ -3989,7 +4087,7 @@ class LanRunWiringTest(unittest.TestCase):
         self.assertIn(f"LAN: https://127.0.0.1:{port}", result.stderr)
         tls_dir = (
             self.home
-            / ".local/state/opencode-sandbox/projects/lan-tls-key/tls"
+            / ".local/state/opencode-sandbox/project/lan-tls-key/tls"
         )
         self.assertEqual(tls_dir.stat().st_mode & 0o777, 0o700)
         certs = sorted(tls_dir.glob("127.0.0.1_*.crt"))
@@ -3998,8 +4096,7 @@ class LanRunWiringTest(unittest.TestCase):
         self.assertEqual(certs[0].stat().st_mode & 0o777, 0o600)
         self.assertEqual(key.stat().st_mode & 0o777, 0o600)
         args = self.argv_file.read_text(encoding="utf-8").splitlines()
-        self.assertIn("--tmpfs", args)
-        self.assertIn(str(self.home / ".local/state/opencode/tls"), args)
+        # Generated TLS is host-only: it never appears in the sandbox argv.
         self.assertNotIn(str(tls_dir), args)
 
 
@@ -4056,15 +4153,15 @@ class LanTlsTest(unittest.TestCase):
         with mock.patch.object(sandbox, "SANDBOX_ROOT", self.root):
             self.assertEqual(
                 sandbox.tls_dir_path("project", "abc"),
-                self.root / "projects/abc/tls",
+                self.root / "project/abc/tls",
             )
             self.assertEqual(
                 sandbox.tls_dir_path("off", "abc"),
-                self.root / "projects/abc/tls",
+                self.root / "project/abc/tls",
             )
             self.assertEqual(
                 sandbox.tls_dir_path("shared", "abc"),
-                self.root / "tls",
+                self.root / "shared/tls",
             )
 
     def test_valid_tls_host(self) -> None:
@@ -4290,7 +4387,7 @@ class LanTlsTest(unittest.TestCase):
         self.assertIsInstance(context, ssl.SSLContext)
         self.assertEqual(hosts, ["192.168.1.50"])
         assert tls_dir is not None
-        self.assertEqual(tls_dir, self.root / "projects/key/tls")
+        self.assertEqual(tls_dir, self.root / "project/key/tls")
         self.assertEqual(tls_dir.stat().st_mode & 0o777, 0o700)
         certs = sorted(tls_dir.glob("192.168.1.50_*.crt"))
         self.assertEqual(len(certs), 1, list(tls_dir.iterdir()))
@@ -4492,21 +4589,21 @@ class LanTlsTest(unittest.TestCase):
             project_key="proj",
         )
         assert project_dir is not None
-        self.assertEqual(project_dir, self.root / "projects/proj/tls")
+        self.assertEqual(project_dir, self.root / "project/proj/tls")
         _ctx, _hosts, shared_dir = self.prepare(
             mode="generate",
             identity_scope="shared",
             project_key="proj",
         )
         assert shared_dir is not None
-        self.assertEqual(shared_dir, self.root / "tls")
+        self.assertEqual(shared_dir, self.root / "shared/tls")
         _ctx, _hosts, off_dir = self.prepare(
             mode="generate",
             identity_scope="off",
             project_key="other",
         )
         assert off_dir is not None
-        self.assertEqual(off_dir, self.root / "projects/other/tls")
+        self.assertEqual(off_dir, self.root / "project/other/tls")
 
     @unittest.skipUnless(openssl_path(), "openssl not installed")
     def test_generate_wildcard_sans_and_advertised_hosts(self) -> None:
@@ -4865,11 +4962,11 @@ class IdentityStoreTest(unittest.TestCase):
         with mock.patch.object(sandbox, "SANDBOX_ROOT", self.root):
             self.assertEqual(
                 sandbox.identity_dir_path("project", "abc"),
-                self.root / "identity/project-abc",
+                self.root / "project/abc/identity",
             )
             self.assertEqual(
                 sandbox.identity_dir_path("shared", "abc"),
-                self.root / "identity/shared",
+                self.root / "shared/identity",
             )
 
     def test_round_trip_and_mode(self) -> None:
@@ -5050,7 +5147,7 @@ class IdentityStoreTest(unittest.TestCase):
             )
             self.assertEqual(
                 sandbox.identity_dir_path("shared", "a"),
-                self.root / "identity/shared",
+                self.root / "shared/identity",
             )
 
 
@@ -5596,8 +5693,9 @@ class PersistentRunTest(unittest.TestCase):
         return json.loads(
             (
                 self.home
-                / ".local/state/opencode-sandbox/identity"
-                / f"project-{key}"
+                / ".local/state/opencode-sandbox/project"
+                / key
+                / "identity"
                 / "service.json"
             ).read_text(encoding="utf-8")
         )
@@ -5606,7 +5704,7 @@ class PersistentRunTest(unittest.TestCase):
         result = self.run_script({"OPENCODE_SANDBOX_PROJECT_KEY": "plainkey"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(
-            (self.home / ".local/state/opencode-sandbox/identity").exists()
+            (self.home / ".local/state/opencode-sandbox/project/plainkey/identity").exists()
         )
         self.assertFalse(
             (self.home / ".local/state/opencode-sandbox/pair").exists()
@@ -5622,7 +5720,7 @@ class PersistentRunTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(
-            (self.home / ".local/state/opencode-sandbox/identity").exists()
+            (self.home / ".local/state/opencode-sandbox/shared").exists()
         )
         self.assertFalse((self.project / "opencode-sandbox.yaml").exists())
 
@@ -5639,7 +5737,7 @@ class PersistentRunTest(unittest.TestCase):
         self.assertEqual(state["password"], data1["password"])
         lock = (
             self.home
-            / ".local/state/opencode-sandbox/identity/project-persist/.lock"
+            / ".local/state/opencode-sandbox/project/persist/identity/.lock"
         )
         self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
 
@@ -5654,7 +5752,7 @@ class PersistentRunTest(unittest.TestCase):
 
     def test_tunnel_route_is_injected_and_persisted(self) -> None:
         identity = (
-            self.home / ".local/state/opencode-sandbox/identity/project-route"
+            self.home / ".local/state/opencode-sandbox/project/route/identity"
         )
         tunnel = identity / "opentunnel/default"
         tunnel.mkdir(parents=True)
@@ -5679,7 +5777,7 @@ class PersistentRunTest(unittest.TestCase):
 
     def test_legacy_hostname_route_is_replaced(self) -> None:
         identity = (
-            self.home / ".local/state/opencode-sandbox/identity/project-legacy"
+            self.home / ".local/state/opencode-sandbox/project/legacy/identity"
         )
         tunnel = identity / "opentunnel/default"
         tunnel.mkdir(parents=True)
@@ -5715,7 +5813,7 @@ class PersistentRunTest(unittest.TestCase):
 
     def test_lock_contention_fails_fast(self) -> None:
         identity = (
-            self.home / ".local/state/opencode-sandbox/identity/project-locked"
+            self.home / ".local/state/opencode-sandbox/project/locked/identity"
         )
         identity.mkdir(parents=True)
         os.chmod(identity, 0o700)
@@ -5733,7 +5831,7 @@ class PersistentRunTest(unittest.TestCase):
         self.assertIn("holds the project identity lock", result.stderr)
 
     def test_shared_lock_contention_fails_across_projects(self) -> None:
-        shared = self.home / ".local/state/opencode-sandbox/identity/shared"
+        shared = self.home / ".local/state/opencode-sandbox/shared/identity"
         shared.mkdir(parents=True)
         os.chmod(shared, 0o700)
         fd = sandbox.acquire_identity_lock(shared / ".lock", "shared")
@@ -5766,6 +5864,24 @@ class PersistentRunTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ignoring port", result.stderr)
         self.assertEqual(self.read_service()["port"], 43000)
+
+    def test_shared_identity_scope_layout(self) -> None:
+        result = self.run_script(
+            {
+                "OPENCODE_SANDBOX_PROJECT_KEY": "sharedkey",
+                "OPENCODE_SANDBOX_PROJECT_IDENTITY": "shared",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "remote",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        root = self.home / ".local/state/opencode-sandbox"
+        shared_identity = root / "shared/identity"
+        self.assertTrue((shared_identity / ".lock").is_file())
+        self.assertEqual(shared_identity.stat().st_mode & 0o777, 0o700)
+        # The per-project instance keeps only state; identity lives in shared/.
+        instance = root / "project/sharedkey"
+        self.assertTrue((instance / "state").is_dir())
+        self.assertFalse((instance / "identity").exists())
 
     def test_explicit_port_is_not_claimed_into_yaml(self) -> None:
         port = sandbox.pick_port()
@@ -5824,7 +5940,10 @@ class PersistentRunTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("clients cannot reconnect", result.stderr)
         self.assertFalse(
-            (self.home / ".local/state/opencode-sandbox/identity").exists()
+            (
+                self.home
+                / ".local/state/opencode-sandbox/project/nonpersist/identity"
+            ).exists()
         )
 
     def test_remote_claim_failure_warns_and_continues(self) -> None:
