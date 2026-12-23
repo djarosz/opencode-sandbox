@@ -14,11 +14,12 @@ Environment variables:
         host    - legacy behavior, shared network with the host
   OPENCODE_SANDBOX_NETWORK_BACKEND
       Userspace network helper for proxy mode:
-        auto         - require pasta, fail closed if it is missing (default)
-        pasta        - require pasta (passt package)
+        pasta        - require pasta (passt package); default
         slirp4netns  - opt in to slirp4netns (slirp4netns package)
       Selection is by binary presence on PATH only: an installed-but-broken
-      pasta is reported as a startup failure, it does not fall back.
+      pasta is reported as a startup failure, it does not fall back or select
+      slirp4netns implicitly. If pasta is missing the launcher fails closed and
+      points at the explicit slirp4netns opt-in.
       pasta is splice-only and forwards just the proxy's loopback port, so its
       egress is limited to the proxy. slirp4netns is a weaker, opt-in fallback:
       it NATs the sandbox onto the host, so the sandbox reaches the host
@@ -45,35 +46,43 @@ Environment variables:
       Supports exact hosts and wildcard subdomains ("*.example.com").
       Default: DEFAULT_ALLOW_HOSTS (OpenRouter, models.dev, Ollama Cloud,
       OpenCode models, and OpenCode web search providers).
-  OPENCODE_SANDBOX_PAIRING_REMOTE
-      Set to "1", "true", "yes" or "on" to expose the sandbox server through
-      OpenTunnel (and let `opencode pair --remote` work inside the sandbox).
-      It gives the sandbox a writable copy of CONFIG_DIR (so service.json can
-      be persisted), adds REMOTE_PAIR_ALLOW_HOSTS to the proxy allowlist,
-      injects a stable remote route label so the server establishes the tunnel,
-      and (unless OPENCODE_SANDBOX_PROJECT_IDENTITY=off) persists the sandbox password,
-      tunnel identity and route label across runs so paired clients reconnect.
-      The launcher prints one one-time pairing link host-side when the tunnel
-      URL is ready and writes it to the pairing state file (see below).
-      Default off; this exposes the sandbox's own server to the internet and
-      lets the sandbox modify a copy of your config tree.
+  OPENCODE_SANDBOX_PAIRING_MODE
+      Pairing exposure mode: off (default), remote or lan.
+        off    - no identity store, no identity lock, no LAN relay and no
+                 inbound listener.
+        remote - expose the sandbox server through OpenTunnel (and let
+                 `opencode pair --remote` work inside the sandbox). It gives
+                 the sandbox a writable copy of CONFIG_DIR (so service.json can
+                 be persisted), adds REMOTE_PAIR_ALLOW_HOSTS to the proxy
+                 allowlist, injects a stable remote route label so the server
+                 establishes the tunnel, and (unless
+                 OPENCODE_SANDBOX_PROJECT_IDENTITY=off) persists the sandbox
+                 password, tunnel identity and route label across runs so
+                 paired clients reconnect. This exposes the sandbox's own
+                 server to the internet and lets the sandbox modify a copy of
+                 your config tree.
+        lan    - serve the sandbox server on the LAN through a host relay.
+                 Requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta
+                 backend. The launcher publishes the sandbox server on host
+                 loopback and forwards to it from OPENCODE_SANDBOX_PAIRING_LAN_ADDR.
+                 Traffic is plain HTTP protected only by the sandbox password.
+      Pairing is done inside the sandboxed opencode TUI via /terminal:
+      `opencode pair --remote` for remote mode, or
+      `opencode pair --url http://<lan_addr>:<port>` for LAN mode.
+  OPENCODE_SANDBOX_PAIRING_LAN_ADDR
+      LAN bind address for pairing.mode=lan: an IPv4 literal, `private` (the
+      discovered private IPv4 LAN address), or a DNS hostname resolved to an
+      IPv4 address. Default: 127.0.0.1. Resolution failure prints a warning on
+      stderr and exits non-zero before the proxy, relay and sandbox start; the
+      resolved address must also pass the bindability probe.
   OPENCODE_SANDBOX_PROJECT_IDENTITY
       Persistence scope for remote/LAN reconnection: project (default; one
       identity per project sandbox key), shared (one identity for all projects,
       one active run at a time) or off (no persistence; random per-run
       password/port). It is a scope selector, not an enablement: without
-      pairing.remote or pairing.lan it is inert. The identity store lives in
+      pairing.mode remote or lan it is inert. The identity store lives in
       ~/.local/state/opencode-sandbox/identity/ and is never bound into the
       sandbox; only the OpenTunnel keys are exposed there.
-  OPENCODE_SANDBOX_PAIRING_LAN
-      Serve the sandbox server on the LAN through a host relay: off (default),
-      auto, auto:<port>, <ipv4>, <ipv4>:<port> or 0.0.0.0[:<port>]. Requires
-      OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta backend, and is mutually
-      exclusive with pairing.remote. `auto` binds the discovered private IPv4 and
-      is never written back to YAML. The launcher prints one one-time pairing
-      link host-side when the server is ready and writes it plus a QR code to
-      the pairing state files (see below). Traffic is plain HTTP protected only by the
-      sandbox password; prefer `auto` or an explicit LAN address.
   OPENCODE_SANDBOX_PAIRING_LAN_CORS
       Space- or comma-separated http(s) origins allowed for browser clients on
       the LAN (written as the service config `cors` array). Empty by default.
@@ -125,9 +134,9 @@ Configuration files:
   it is absent): the sandboxed workload can neither modify nor create it, and
   any write-back (the persistent port) happens host-side before the sandbox
   starts. Settings are grouped one level deep under four groups:
-    network: mode (proxy|offline|host), backend (auto|pasta|slirp4netns),
+    network: mode (proxy|offline|host), backend (pasta|slirp4netns),
       allow_hosts (string or list), port (int), tunnel_idle (number, seconds);
-    pairing: remote (bool), lan (off|auto|<ipv4>[:port]|0.0.0.0[:port]),
+    pairing: mode (off|remote|lan), lan_addr (IPv4|private|hostname),
       lan_cors (string or list);
     project: key (state-dir key), identity (project|shared|off);
     runtime: seccomp (bool), tty (isolated|shared), extra_env (string or list).
@@ -146,25 +155,20 @@ The sandboxed process starts from a cleared environment: only HOME, PATH,
 SDKMAN_DIR, JAVA_HOME, the proxy variables and a small locale/terminal
 passthrough list (ENV_PASSTHROUGH) are forwarded; extras come from
 OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV. The in-sandbox service.json gets a sandbox-only
-password and never the host one; with a persistent identity (pairing.remote or
-pairing.lan) that password is reused across runs so clients stay paired.
+password and never the host one; with a persistent identity (pairing.mode
+remote or lan) that password is reused across runs so clients stay paired.
 
-When pairing.remote or pairing.lan is enabled the launcher starts a host-side pairing
-helper: once the in-sandbox server answers on its loopback-published port (in
-remote mode, once the tunnel URL is advertised too), it creates one one-time
-opencode pairing code, prints `<url>/auth/connect/<code>` once on stderr, and
-writes the same links (mode, timestamps, expiry; never the password) to
-~/.local/state/opencode-sandbox/pair/<project-key>.json with mode 0600, and a
-terminal-scannable QR code (Unicode half blocks, quiet border) of opencode's
-pairing payload {"code": ..., "urls": [...]} to
-~/.local/state/opencode-sandbox/pair/<project-key>-qr.txt with mode 0600.
-Codes expire (typically five minutes) and are single-use, so only the endpoint
-and password persist. For pairing.remote in proxy mode the sandbox server is also
-published on host loopback (password-protected) so the helper can reach it;
-for pairing.lan the existing relay publish port is used. The pairing state files are
-outside the sandbox binds; `pair` is a reserved project key.
+Pairing is performed inside the sandboxed opencode TUI via /terminal:
+`opencode pair --remote` for pairing.mode=remote, or
+`opencode pair --url http://<lan_addr>:<port>` for pairing.mode=lan. The
+launcher does not create pairing links, codes or QR files host-side. For
+pairing.mode=remote the launcher injects a stable remote route label; the
+sandbox server establishes the tunnel on startup. For pairing.mode=lan the
+launcher publishes the sandbox server on host loopback through pasta, runs the
+host LAN relay and prints the stable LAN URL(s); the relay only forwards to
+that fixed upstream and does not widen egress.
 
-Without pairing.remote or pairing.lan the launcher creates no identity store, takes no
+Without pairing.mode remote or lan the launcher creates no identity store, takes no
 identity lock, starts no LAN relay, claims no port and writes no config: the
 exposure is exactly the allowlisted outbound proxy (or offline/host network).
 LAN ingress does not widen egress; the proxy allowlist still applies.
@@ -193,12 +197,10 @@ Prefer pasta and select slirp4netns only when you accept that.
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import fcntl
 import fnmatch
 import hashlib
-import http.client
 import ipaddress
 import json
 import math
@@ -218,7 +220,6 @@ import tempfile
 import threading
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, NoReturn, TextIO
 from urllib.parse import urlsplit
@@ -245,14 +246,16 @@ DEFAULT_ALLOW_HOSTS = (
 )
 PROXY_PORT = 443
 
-# Opt-in `opencode pair --remote` support. When OPENCODE_SANDBOX_PAIRING_REMOTE is
-# truthy the sandbox gets a writable copy of CONFIG_DIR and these extra hosts
-# are added to the proxy allowlist (the OpenTunnel relay/control plane).
-REMOTE_PAIR_TRUTHY = frozenset({"1", "true", "yes", "on"})
+# Opt-in `opencode pair --remote` support. When pairing.mode is remote the
+# sandbox gets a writable copy of CONFIG_DIR and these extra hosts are added
+# to the proxy allowlist (the OpenTunnel relay/control plane).
 REMOTE_PAIR_ALLOW_HOSTS = "opentunnel.xyz *.opentunnel.xyz *.anomalyco.workers.dev"
+PAIRING_MODES = ("off", "remote", "lan")
+DEFAULT_PAIRING_MODE = "off"
+DEFAULT_LAN_ADDR = "127.0.0.1"
 
-# Persistent identity settings (identity/persistent-connections.md). Both
-# surfaces default to off: without pairing.remote or pairing.lan the launcher creates no
+# Persistent identity settings (identity/persistent-connections.md). Pairing
+# defaults to off: without pairing.mode remote or lan the launcher creates no
 # identity store, takes no lock and writes no config.
 IDENTITY_SCOPES = ("project", "shared", "off")
 DEFAULT_IDENTITY_SCOPE = "project"
@@ -273,19 +276,12 @@ OPENTUNNEL_DIR_NAME = "opentunnel"
 # `$HOME/.local/share/opentunnel` is the opencode tunnel identity location
 # (verified against opencode 2.6.7); it is bound over the ephemeral HOME.
 OPENTUNNEL_HOME_SUFFIX = Path(".local/share/opentunnel")
-# Host-side auto-pairing: a one-time link file and loopback HTTP helper.
-PAIR_DIR_NAME = "pair"
-PAIR_HTTP_TIMEOUT = 1.0
-PAIR_POLL_INTERVAL = 0.25
-PAIR_REMOTE_POLL_INTERVAL = 0.5
-PAIR_MAX_RESPONSE_BYTES = 64 * 1024
-PAIR_CODE_PATTERN = re.compile(r"[A-Za-z0-9._~-]+")
 ROUTE_LABEL_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 # LAN surface: a host relay in front of the pasta-published loopback port.
 LAN_MAX_CONNECTIONS = 64
 LAN_UPSTREAM_RETRY = 2.0
 LAN_UPSTREAM_RETRY_INTERVAL = 0.05
-# RFC1918 only: `pairing.lan: auto` never advertises link-local, CGNAT or loopback.
+# RFC1918 only: `pairing.lan_addr: private` never advertises link-local, CGNAT or loopback.
 RFC1918_NETWORKS = tuple(
     ipaddress.ip_network(value)
     for value in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
@@ -297,10 +293,10 @@ CONFIG_PORT_COMMENT = (
     "# Remove or change this value to claim a different port.\n"
 )
 
-# Network helpers usable as the proxy-mode transport. "auto" requires pasta
-# (splice-only, forwards just the proxy port); slirp4netns is opt-in only.
+# Network helpers usable as the proxy-mode transport. pasta is the default
+# (splice-only, forwards just the proxy port); slirp4netns is explicit opt-in.
 # Selection looks at PATH only; a broken helper fails at startup.
-NET_BACKENDS = ("auto", "pasta", "slirp4netns")
+NET_BACKENDS = ("pasta", "slirp4netns")
 # slirp4netns requires a TAP name and exposes the host loopback to the sandbox
 # at 10.0.2.2 (its default vhost); that address is where the proxy is reached.
 SLIRP_TAPNAME = "tap0"
@@ -422,7 +418,7 @@ CONFIG_FILE_NAME = "opencode-sandbox.yaml"
 # ``group.leaf`` (dotted) and maps 1:1 to an OPENCODE_SANDBOX_* env var.
 CONFIG_GROUPS: dict[str, tuple[str, ...]] = {
     "network": ("mode", "backend", "allow_hosts", "port", "tunnel_idle"),
-    "pairing": ("remote", "lan", "lan_cors"),
+    "pairing": ("mode", "lan_addr", "lan_cors"),
     "project": ("key", "identity"),
     "runtime": ("seccomp", "tty", "extra_env"),
 }
@@ -432,8 +428,8 @@ CONFIG_KEY_ENV: dict[str, str] = {
     "network.allow_hosts": "OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS",
     "network.port": "OPENCODE_SANDBOX_NETWORK_PORT",
     "network.tunnel_idle": "OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE",
-    "pairing.remote": "OPENCODE_SANDBOX_PAIRING_REMOTE",
-    "pairing.lan": "OPENCODE_SANDBOX_PAIRING_LAN",
+    "pairing.mode": "OPENCODE_SANDBOX_PAIRING_MODE",
+    "pairing.lan_addr": "OPENCODE_SANDBOX_PAIRING_LAN_ADDR",
     "pairing.lan_cors": "OPENCODE_SANDBOX_PAIRING_LAN_CORS",
     "project.key": "OPENCODE_SANDBOX_PROJECT_KEY",
     "project.identity": "OPENCODE_SANDBOX_PROJECT_IDENTITY",
@@ -451,8 +447,6 @@ LEGACY_ENV_RENAMES: tuple[tuple[str, str], ...] = (
     ("OPENCODE_SANDBOX_ALLOW_HOSTS", "OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS"),
     ("OPENCODE_SANDBOX_PORT", "OPENCODE_SANDBOX_NETWORK_PORT"),
     ("OPENCODE_SANDBOX_TUNNEL_IDLE", "OPENCODE_SANDBOX_NETWORK_TUNNEL_IDLE"),
-    ("OPENCODE_SANDBOX_REMOTE_PAIR", "OPENCODE_SANDBOX_PAIRING_REMOTE"),
-    ("OPENCODE_SANDBOX_LAN", "OPENCODE_SANDBOX_PAIRING_LAN"),
     ("OPENCODE_SANDBOX_LAN_CORS", "OPENCODE_SANDBOX_PAIRING_LAN_CORS"),
     ("OPENCODE_SANDBOX_KEY", "OPENCODE_SANDBOX_PROJECT_KEY"),
     ("OPENCODE_SANDBOX_IDENTITY", "OPENCODE_SANDBOX_PROJECT_IDENTITY"),
@@ -1073,7 +1067,8 @@ def _config_file_value(key: str, value: object, source: str) -> str:
     if key in (
         "network.mode",
         "network.backend",
-        "pairing.lan",
+        "pairing.mode",
+        "pairing.lan_addr",
         "project.key",
         "project.identity",
         "runtime.tty",
@@ -1095,11 +1090,9 @@ def _config_file_value(key: str, value: object, source: str) -> str:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             type_error("a number")
         return str(value)
-    if key in ("pairing.remote", "runtime.seccomp"):
+    if key == "runtime.seccomp":
         if not isinstance(value, bool):
             type_error("a boolean (true/false)")
-        if key == "pairing.remote":
-            return "true" if value else "false"
         return "1" if value else "0"
     raise AssertionError(f"unhandled config key {key!r}")
 
@@ -1245,62 +1238,15 @@ def selected_tty_mode() -> str:
     return raw
 
 
-@dataclass(frozen=True)
-class LanSpec:
-    """Parsed ``OPENCODE_SANDBOX_PAIRING_LAN`` value."""
-
-    address: str  # "auto", "0.0.0.0" or an IPv4 literal
-    port: int | None
-
-
-def _parse_port(text: str, setting: str) -> int:
-    if not text.isdigit():
-        die(f"invalid {setting}: {text!r} (expected 1-65535)")
-    port = int(text)
-    if not 1 <= port <= 65535:
-        die(f"invalid {setting}: {text!r} (expected 1-65535)")
-    return port
-
-
-def parse_lan_spec(value: str) -> LanSpec | None:
-    """Parse a LAN setting; ``None`` means off. Invalid values are fatal."""
-    raw = value.strip()
-    if raw in ("", "off"):
-        return None
-    expected = "off|auto|<ipv4>[:port]|0.0.0.0[:port]"
-    if raw == "auto":
-        return LanSpec("auto", None)
-    if raw.startswith("auto:"):
-        return LanSpec("auto", _parse_port(raw[5:], "OPENCODE_SANDBOX_PAIRING_LAN"))
-    address, separator, port_text = raw.rpartition(":")
-    if separator:
-        if ":" in address:
-            die(
-                f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected {expected})"
-            )
-        port = _parse_port(port_text, "OPENCODE_SANDBOX_PAIRING_LAN")
-    else:
-        address, port = raw, None
-    try:
-        parsed = ipaddress.ip_address(address)
-    except ValueError:
-        die(f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected {expected})")
-    if not isinstance(parsed, ipaddress.IPv4Address):
+def selected_pairing_mode() -> str:
+    """Pairing exposure mode: ``off`` (default), ``remote`` or ``lan``."""
+    raw = os.environ.get("OPENCODE_SANDBOX_PAIRING_MODE", DEFAULT_PAIRING_MODE)
+    if raw not in PAIRING_MODES:
         die(
-            f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (expected an IPv4 address)"
+            f"invalid OPENCODE_SANDBOX_PAIRING_MODE: {raw!r} "
+            f"(expected {'|'.join(PAIRING_MODES)})"
         )
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.bind((address, 0))
-    except OSError as exc:
-        die(f"invalid OPENCODE_SANDBOX_PAIRING_LAN: {value!r} (not bindable: {exc})")
-    if address == "127.0.0.1":
-        print(
-            "warning: OPENCODE_SANDBOX_PAIRING_LAN=127.0.0.1 is not a LAN address; "
-            "LAN clients cannot connect to the sandbox",
-            file=sys.stderr,
-        )
-    return LanSpec(address, port)
+    return raw
 
 
 def _is_private_ipv4(value: str) -> bool:
@@ -1351,7 +1297,7 @@ def interface_addresses() -> list[tuple[str, str]]:
 
 
 def discover_lan_ip() -> str | None:
-    """Private non-loopback IPv4 for ``pairing.lan: auto``; ``None`` when unavailable."""
+    """Private non-loopback IPv4 for ``pairing.lan_addr: private``; ``None`` when unavailable."""
     route_ip = _default_route_ipv4()
     interfaces = interface_addresses()
     if route_ip and _is_private_ipv4(route_ip):
@@ -1366,16 +1312,66 @@ def discover_lan_ip() -> str | None:
     return None
 
 
-def resolve_lan_address(spec: LanSpec) -> str:
-    """Concrete bind address for a LAN spec (resolves ``auto``)."""
-    if spec.address != "auto":
-        return spec.address
-    address = discover_lan_ip()
-    if address is None:
-        die(
-            "OPENCODE_SANDBOX_PAIRING_LAN=auto found no private IPv4 LAN address; "
-            "set it explicitly"
-        )
+def resolve_lan_address(value: str) -> str:
+    """Resolve ``OPENCODE_SANDBOX_PAIRING_LAN_ADDR`` to a bindable IPv4 address.
+
+    ``private`` selects the discovered private IPv4 LAN address; an IPv4
+    literal is used directly; any other value is resolved as a DNS hostname
+    (IPv4 only). Resolution failures print a warning and exit non-zero; the
+    result must pass a bindability probe.
+    """
+    setting = "OPENCODE_SANDBOX_PAIRING_LAN_ADDR"
+    expected = "an IPv4 address, private, or a resolvable hostname"
+    raw = value.strip()
+    if not raw:
+        die(f"invalid {setting}: {value!r} (expected {expected})")
+    if raw == "private":
+        address = discover_lan_ip()
+        if address is None:
+            print(
+                f"warning: {setting}=private found no private IPv4 LAN address",
+                file=sys.stderr,
+            )
+            die(
+                f"{setting}=private found no private IPv4 LAN address; "
+                "set it explicitly"
+            )
+    else:
+        try:
+            parsed = ipaddress.ip_address(raw)
+        except ValueError:
+            try:
+                infos = socket.getaddrinfo(
+                    raw, 0, family=socket.AF_INET, type=socket.SOCK_STREAM
+                )
+            except OSError as exc:
+                print(
+                    f"warning: cannot resolve {setting}={value!r} to an IPv4 "
+                    f"address: {exc}",
+                    file=sys.stderr,
+                )
+                die(f"invalid {setting}: {value!r} (expected {expected})")
+            addresses: list[str] = []
+            for info in infos:
+                sockaddr = info[4]
+                if sockaddr and isinstance(sockaddr[0], str) and sockaddr[0] not in addresses:
+                    addresses.append(sockaddr[0])
+            if not addresses:
+                print(
+                    f"warning: {setting}={value!r} resolved to no IPv4 address",
+                    file=sys.stderr,
+                )
+                die(f"invalid {setting}: {value!r} (expected {expected})")
+            address = addresses[0]
+        else:
+            if not isinstance(parsed, ipaddress.IPv4Address):
+                die(f"invalid {setting}: {value!r} (expected {expected})")
+            address = str(parsed)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((address, 0))
+    except OSError as exc:
+        die(f"invalid {setting}: {value!r} (not bindable: {exc})")
     return address
 
 
@@ -1396,7 +1392,7 @@ def lan_pairing_addresses(address: str) -> list[str]:
 
 
 def print_lan_pairing(address: str, port: int, cors: Sequence[str]) -> None:
-    """Print the stable LAN URL(s); the one-time link is printed host-side."""
+    """Print the stable LAN URL(s) and CORS hint."""
     addresses = lan_pairing_addresses(address)
     if not addresses:
         print(
@@ -1983,30 +1979,27 @@ def tunnel_idle_timeout() -> float:
 def select_net_backend() -> tuple[str, str]:
     """Pick the proxy-mode network helper: ``(name, binary_path)``.
 
-    OPENCODE_SANDBOX_NETWORK_BACKEND pins one helper; ``auto`` (the default)
-    requires pasta and fails closed, pointing at the slirp4netns opt-in. The
-    weaker slirp4netns helper is never selected implicitly.
+    OPENCODE_SANDBOX_NETWORK_BACKEND defaults to ``pasta``; ``slirp4netns``
+    is explicit opt-in and never selected implicitly. A missing pasta fails
+    closed and points at the slirp4netns opt-in.
     """
-    requested = os.environ.get("OPENCODE_SANDBOX_NETWORK_BACKEND", "auto")
+    requested = os.environ.get("OPENCODE_SANDBOX_NETWORK_BACKEND", "pasta")
     if requested not in NET_BACKENDS:
         die(
             f"invalid OPENCODE_SANDBOX_NETWORK_BACKEND: {requested} "
-            "(auto|pasta|slirp4netns)"
+            f"({'|'.join(NET_BACKENDS)})"
         )
     packages = {"pasta": "passt package", "slirp4netns": "slirp4netns package"}
-    if requested == "auto":
-        found = shutil.which("pasta")
-        if found:
-            return "pasta", found
+    found = shutil.which(requested)
+    if found:
+        return requested, found
+    if requested == "pasta":
         die(
             "pasta not found in PATH (passt package). Install passt, or opt in "
             "to the weaker slirp4netns fallback with "
             "OPENCODE_SANDBOX_NETWORK_BACKEND=slirp4netns (it exposes host "
             "loopback at 10.0.2.2, and without nft+nsenter, full NAT egress)"
         )
-    found = shutil.which(requested)
-    if found:
-        return requested, found
     die(f"{requested} not found in PATH ({packages[requested]})")
 
 
@@ -2443,8 +2436,8 @@ class SandboxProxy:
 class LanRelay:
     """Raw TCP relay from the host LAN address to the pasta-published port.
 
-    The sandbox server binds ``127.0.0.1:<lan_port>`` in its own netns; pasta
-    publishes it on host ``127.0.0.1:<publish_port>``. This relay is what LAN
+    The sandbox server binds ``127.0.0.1:<sandbox_port>`` in its own netns;
+    pasta publishes it on host ``127.0.0.1:<publish_port>``. This relay is what LAN
     clients connect to, and it only ever forwards to that fixed upstream, so it
     is not an open proxy. It does not authenticate: the sandbox server's Basic
     password is the only access control, and LAN traffic is plain HTTP.
@@ -2626,695 +2619,6 @@ class LanRelay:
                 if writer is not None:
                     with contextlib.suppress(Exception):
                         writer.close()
-
-
-# --- Minimal QR Code encoder (Model 2, byte mode, ECC level M, stdlib only) ---
-# Tables for versions 1-40 at error-correction level M.
-QR_ECC_CODEWORDS_PER_BLOCK = (
-    10,
-    16,
-    26,
-    18,
-    24,
-    16,
-    18,
-    22,
-    22,
-    26,
-    30,
-    22,
-    22,
-    24,
-    24,
-    28,
-    28,
-    26,
-    26,
-    26,
-    26,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-    28,
-)
-QR_NUM_ERROR_CORRECTION_BLOCKS = (
-    1,
-    1,
-    1,
-    2,
-    2,
-    4,
-    4,
-    4,
-    5,
-    5,
-    5,
-    8,
-    9,
-    9,
-    10,
-    10,
-    11,
-    13,
-    14,
-    16,
-    17,
-    17,
-    18,
-    20,
-    21,
-    23,
-    25,
-    26,
-    28,
-    29,
-    31,
-    33,
-    35,
-    37,
-    38,
-    40,
-    43,
-    45,
-    47,
-    49,
-)
-
-
-def _qr_raw_data_modules(version: int) -> int:
-    result = (16 * version + 128) * version + 64
-    if version >= 2:
-        num_align = version // 7 + 2
-        result -= (25 * num_align - 10) * num_align - 55
-        if version >= 7:
-            result -= 36
-    return result
-
-
-def _qr_data_codewords(version: int) -> int:
-    blocks = QR_NUM_ERROR_CORRECTION_BLOCKS[version - 1]
-    ecc = QR_ECC_CODEWORDS_PER_BLOCK[version - 1]
-    return _qr_raw_data_modules(version) // 8 - ecc * blocks
-
-
-def _qr_choose_version(byte_len: int) -> int:
-    for version in range(1, 41):
-        count_bits = 8 if version <= 9 else 16
-        if 4 + count_bits + byte_len * 8 <= _qr_data_codewords(version) * 8:
-            return version
-    raise ValueError("QR payload is too large")
-
-
-def _qr_alignment_positions(version: int) -> list[int]:
-    if version == 1:
-        return []
-    num_align = version // 7 + 2
-    if version == 32:
-        step = 26
-    else:
-        step = (version * 4 + num_align * 2 + 1) // (num_align * 2 - 2) * 2
-    result = [6]
-    pos = version * 4 + 10
-    for _ in range(num_align - 1):
-        result.insert(1, pos)
-        pos -= step
-    return result
-
-
-def _gf_multiply(x: int, y: int) -> int:
-    z = 0
-    for i in range(7, -1, -1):
-        z = (z << 1) ^ ((z >> 7) * 0x11D)
-        z ^= ((y >> i) & 1) * x
-    return z
-
-
-def _qr_reed_solomon_divisor(degree: int) -> list[int]:
-    result = [0] * (degree - 1) + [1]
-    root = 1
-    for _ in range(degree):
-        for j in range(degree):
-            result[j] = _gf_multiply(result[j], root)
-            if j + 1 < degree:
-                result[j] ^= result[j + 1]
-        root = _gf_multiply(root, 0x02)
-    return result
-
-
-def _qr_reed_solomon_remainder(
-    data: Sequence[int], divisor: Sequence[int]
-) -> list[int]:
-    result = [0] * len(divisor)
-    for b in data:
-        factor = b ^ result.pop(0)
-        result.append(0)
-        for i, coef in enumerate(divisor):
-            result[i] ^= _gf_multiply(coef, factor)
-    return result
-
-
-def _qr_add_ecc_and_interleave(data: list[int], version: int) -> list[int]:
-    num_blocks = QR_NUM_ERROR_CORRECTION_BLOCKS[version - 1]
-    block_ecc_len = QR_ECC_CODEWORDS_PER_BLOCK[version - 1]
-    raw_codewords = _qr_raw_data_modules(version) // 8
-    num_data_codewords = raw_codewords - block_ecc_len * num_blocks
-    num_short_blocks = num_blocks - num_data_codewords % num_blocks
-    short_block_len = num_data_codewords // num_blocks
-    divisor = _qr_reed_solomon_divisor(block_ecc_len)
-    blocks: list[list[int]] = []
-    k = 0
-    for i in range(num_blocks):
-        dat_len = short_block_len + (0 if i < num_short_blocks else 1)
-        dat = data[k : k + dat_len]
-        k += dat_len
-        ecc = _qr_reed_solomon_remainder(dat, divisor)
-        if i < num_short_blocks:
-            dat = dat + [0]
-        blocks.append(dat + ecc)
-    result: list[int] = []
-    for i in range(len(blocks[0])):
-        for j, block in enumerate(blocks):
-            if i != short_block_len or j >= num_short_blocks:
-                result.append(block[i])
-    return result
-
-
-def _qr_format_bits(mask: int) -> int:
-    data = mask  # ECC level M is 00.
-    rem = data
-    for _ in range(10):
-        rem = (rem << 1) ^ ((rem >> 9) * 0x537)
-    return ((data << 10) | rem) ^ 0x5412
-
-
-def _qr_version_bits(version: int) -> int:
-    rem = version
-    for _ in range(12):
-        rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
-    return (version << 12) | rem
-
-
-def _qr_mask_bit(mask: int, x: int, y: int) -> bool:
-    if mask == 0:
-        return (x + y) % 2 == 0
-    if mask == 1:
-        return y % 2 == 0
-    if mask == 2:
-        return x % 3 == 0
-    if mask == 3:
-        return (x + y) % 3 == 0
-    if mask == 4:
-        return (x // 3 + y // 2) % 2 == 0
-    if mask == 5:
-        return (x * y) % 2 + (x * y) % 3 == 0
-    if mask == 6:
-        return ((x * y) % 2 + (x * y) % 3) % 2 == 0
-    if mask == 7:
-        return ((x + y) % 2 + (x * y) % 3) % 2 == 0
-    raise ValueError("invalid QR mask")
-
-
-def _qr_penalty(modules: list[list[bool]]) -> int:
-    size = len(modules)
-    penalty = 0
-    for y in range(size):
-        run_color = modules[y][0]
-        run_len = 1
-        for x in range(1, size):
-            if modules[y][x] == run_color:
-                run_len += 1
-            else:
-                if run_len >= 5:
-                    penalty += 3 + run_len - 5
-                run_color = modules[y][x]
-                run_len = 1
-        if run_len >= 5:
-            penalty += 3 + run_len - 5
-    for x in range(size):
-        run_color = modules[0][x]
-        run_len = 1
-        for y in range(1, size):
-            if modules[y][x] == run_color:
-                run_len += 1
-            else:
-                if run_len >= 5:
-                    penalty += 3 + run_len - 5
-                run_color = modules[y][x]
-                run_len = 1
-        if run_len >= 5:
-            penalty += 3 + run_len - 5
-    for y in range(size - 1):
-        for x in range(size - 1):
-            c = modules[y][x]
-            if c == modules[y][x + 1] == modules[y + 1][x] == modules[y + 1][x + 1]:
-                penalty += 3
-    pattern1 = (
-        True,
-        False,
-        True,
-        True,
-        True,
-        False,
-        True,
-        False,
-        False,
-        False,
-        False,
-    )
-    pattern2 = (
-        False,
-        False,
-        False,
-        False,
-        True,
-        False,
-        True,
-        True,
-        True,
-        False,
-        True,
-    )
-    for y in range(size):
-        row = tuple(modules[y][x] for x in range(size))
-        for x in range(size - 10):
-            window = row[x : x + 11]
-            if window == pattern1 or window == pattern2:
-                penalty += 40
-    for x in range(size):
-        col = tuple(modules[y][x] for y in range(size))
-        for y in range(size - 10):
-            window = col[y : y + 11]
-            if window == pattern1 or window == pattern2:
-                penalty += 40
-    dark = sum(1 for row in modules for cell in row if cell)
-    percent = dark * 100 / (size * size)
-    penalty += int(abs(percent - 50) // 5) * 10
-    return penalty
-
-
-def qr_matrix(text: str, mask_pattern: int | None = None) -> list[list[bool]]:
-    """Encode ``text`` as a QR Code matrix (byte mode, level M)."""
-    data_bytes = text.encode("utf-8")
-    version = _qr_choose_version(len(data_bytes))
-    size = version * 4 + 17
-    modules = [[False] * size for _ in range(size)]
-    function = [[False] * size for _ in range(size)]
-
-    def set_function(x: int, y: int, dark: bool) -> None:
-        if 0 <= x < size and 0 <= y < size:
-            modules[y][x] = dark
-            function[y][x] = True
-
-    for i in range(size):
-        set_function(6, i, i % 2 == 0)
-        set_function(i, 6, i % 2 == 0)
-    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
-        for dy in range(-4, 5):
-            for dx in range(-4, 5):
-                dist = max(abs(dx), abs(dy))
-                set_function(cx + dx, cy + dy, dist != 2 and dist != 4)
-    align = _qr_alignment_positions(version)
-    for ay in align:
-        for ax in align:
-            if (
-                (ax == 6 and ay == 6)
-                or (ax == 6 and ay == size - 7)
-                or (ax == size - 7 and ay == 6)
-            ):
-                continue
-            for dy in range(-2, 3):
-                for dx in range(-2, 3):
-                    set_function(
-                        ax + dx,
-                        ay + dy,
-                        max(abs(dx), abs(dy)) != 1,
-                    )
-
-    def draw_format(target: list[list[bool]], mask: int) -> None:
-        bits = _qr_format_bits(mask)
-
-        def bit(i: int) -> bool:
-            return ((bits >> i) & 1) != 0
-
-        for i in range(6):
-            target[i][8] = bit(i)
-        target[7][8] = bit(6)
-        target[8][8] = bit(7)
-        target[8][7] = bit(8)
-        for i in range(9, 15):
-            target[8][14 - i] = bit(i)
-        for i in range(8):
-            target[8][size - 1 - i] = bit(i)
-        for i in range(8, 15):
-            target[size - 15 + i][8] = bit(i)
-        target[size - 8][8] = True
-
-    for i in range(6):
-        set_function(8, i, False)
-    set_function(8, 7, False)
-    set_function(8, 8, False)
-    set_function(7, 8, False)
-    for i in range(9, 15):
-        set_function(14 - i, 8, False)
-    for i in range(8):
-        set_function(size - 1 - i, 8, False)
-    for i in range(8, 15):
-        set_function(8, size - 15 + i, False)
-    set_function(8, size - 8, False)
-    draw_format(modules, 0)
-    if version >= 7:
-        bits = _qr_version_bits(version)
-        for i in range(18):
-            version_bit = ((bits >> i) & 1) != 0
-            a = size - 11 + i % 3
-            b = i // 3
-            set_function(a, b, version_bit)
-            set_function(b, a, version_bit)
-
-    capacity = _qr_data_codewords(version)
-    bits_list: list[int] = []
-
-    def append_bits(value: int, length: int) -> None:
-        for i in range(length - 1, -1, -1):
-            bits_list.append((value >> i) & 1)
-
-    append_bits(0b0100, 4)
-    append_bits(len(data_bytes), 8 if version <= 9 else 16)
-    for value in data_bytes:
-        append_bits(value, 8)
-    append_bits(0, min(4, capacity * 8 - len(bits_list)))
-    while len(bits_list) % 8:
-        bits_list.append(0)
-    data_codewords = [0] * capacity
-    for i in range(0, len(bits_list), 8):
-        val = 0
-        for bit in bits_list[i : i + 8]:
-            val = (val << 1) | bit
-        data_codewords[i // 8] = val
-    pad = 0xEC
-    for i in range(len(bits_list) // 8, capacity):
-        data_codewords[i] = pad
-        pad ^= 0xEC ^ 0x11
-    codewords = _qr_add_ecc_and_interleave(data_codewords, version)
-
-    bit_index = 0
-    total_bits = len(codewords) * 8
-
-    def data_bit(index: int) -> bool:
-        return ((codewords[index >> 3] >> (7 - (index & 7))) & 1) != 0
-
-    right = size - 1
-    while right >= 1:
-        if right == 6:
-            right = 5
-        for vert in range(size):
-            for j in range(2):
-                x = right - j
-                upward = ((right + 1) & 2) == 0
-                y = size - 1 - vert if upward else vert
-                if not function[y][x] and bit_index < total_bits:
-                    modules[y][x] = data_bit(bit_index)
-                    bit_index += 1
-        right -= 2
-
-    masks = range(8) if mask_pattern is None else [mask_pattern]
-    best: list[list[bool]] | None = None
-    best_penalty = -1
-    for mask in masks:
-        candidate = [row[:] for row in modules]
-        for y in range(size):
-            for x in range(size):
-                if not function[y][x] and _qr_mask_bit(mask, x, y):
-                    candidate[y][x] = not candidate[y][x]
-        draw_format(candidate, mask)
-        score = _qr_penalty(candidate)
-        if best is None or score < best_penalty:
-            best = candidate
-            best_penalty = score
-    if best is None:  # masks is always non-empty (range(8) or one pattern)
-        raise ValueError("no QR mask evaluated")
-    return best
-
-
-def render_qr_text(text: str, *, border: int = 4) -> str:
-    """Render a QR code for terminals using Unicode half-block characters."""
-    matrix = qr_matrix(text)
-    size = len(matrix)
-    lines: list[str] = []
-    for y in range(-border, size + border, 2):
-        row_chars: list[str] = []
-        for x in range(-border, size + border):
-            top_dark = 0 <= y < size and 0 <= x < size and matrix[y][x]
-            bottom_y = y + 1
-            bottom_dark = 0 <= bottom_y < size and 0 <= x < size and matrix[bottom_y][x]
-            if top_dark and bottom_dark:
-                row_chars.append("█")
-            elif top_dark:
-                row_chars.append("▀")
-            elif bottom_dark:
-                row_chars.append("▄")
-            else:
-                row_chars.append(" ")
-        lines.append("".join(row_chars))
-    return "\n".join(lines) + "\n"
-
-
-def build_pairing_qr_payload(code: str, urls: Sequence[str]) -> str:
-    """JSON payload opencode pairs into its QR code."""
-    return json.dumps(
-        {"code": code, "urls": list(urls)},
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-
-
-def build_pairing_links(base_urls: Sequence[str], code: str) -> list[str]:
-    """Return ``<base>/auth/connect/<code>`` links (deduped, order kept)."""
-    suffix = f"/auth/connect/{code}"
-    links: list[str] = []
-    for base in base_urls:
-        url = f"{base.rstrip('/')}{suffix}"
-        if url not in links:
-            links.append(url)
-    return links
-
-
-def public_server_urls(info: dict[str, object]) -> list[str]:
-    """Non-loopback HTTP(S) server URLs advertised by ``GET /api/info``."""
-    raw = info.get("urls")
-    if not isinstance(raw, list):
-        return []
-    urls: list[str] = []
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        try:
-            parts = urlsplit(item)
-            hostname = parts.hostname
-        except ValueError:
-            continue
-        if (
-            parts.scheme not in ("http", "https")
-            or not parts.netloc
-            or hostname is None
-            or parts.username is not None
-            or parts.password is not None
-        ):
-            continue
-        host = hostname.lower()
-        if host == "localhost":
-            continue
-        try:
-            if ipaddress.ip_address(host).is_loopback:
-                continue
-        except ValueError:
-            pass
-        base = item.rstrip("/")
-        if base not in urls:
-            urls.append(base)
-    return urls
-
-
-class PairingHelper:
-    """Create one one-time pairing link host-side once the server is ready.
-
-    It talks only to the fixed loopback address where pasta publishes the
-    sandbox server (or the host-loopback port in host network mode). The
-    result is written atomically to ``state_path`` and printed once; it never
-    logs the sandbox password. For remote runs it waits until ``/api/info``
-    advertises the public OpenTunnel URL.
-    """
-
-    def __init__(
-        self,
-        host: str,
-        port: int,
-        password: str,
-        state_path: Path,
-        *,
-        mode: str,
-        lan_urls: Sequence[str] = (),
-        qr_path: Path | None = None,
-    ) -> None:
-        if mode not in ("lan", "remote"):
-            raise ValueError(f"invalid pairing mode: {mode!r}")
-        self.host = host
-        self.port = port
-        self._password = password
-        self.state_path = state_path
-        self.qr_path = (
-            qr_path
-            if qr_path is not None
-            else state_path.with_name(f"{state_path.stem}-qr.txt")
-        )
-        self.mode = mode
-        self._lan_urls = list(lan_urls)
-        self._stop_event = threading.Event()
-        self._done = threading.Event()
-        self._thread = threading.Thread(
-            target=self._run, name="pairing-helper", daemon=True
-        )
-
-    def start(self) -> None:
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=2)
-
-    def wait(self, timeout: float | None = None) -> bool:
-        return self._done.wait(timeout)
-
-    def _request_json(self, method: str, path: str) -> dict[str, object] | None:
-        credentials = base64.b64encode(f"opencode:{self._password}".encode()).decode(
-            "ascii"
-        )
-        headers = {
-            "Authorization": f"Basic {credentials}",
-            "Accept": "application/json",
-        }
-        body: bytes | None = None
-        if method == "POST":
-            body = b""
-            headers["Content-Length"] = "0"
-        conn = http.client.HTTPConnection(
-            self.host, self.port, timeout=PAIR_HTTP_TIMEOUT
-        )
-        try:
-            conn.request(method, path, body=body, headers=headers)
-            response = conn.getresponse()
-            raw = response.read(PAIR_MAX_RESPONSE_BYTES + 1)
-            if response.status != 200 or len(raw) > PAIR_MAX_RESPONSE_BYTES:
-                return None
-            parsed = json.loads(raw.decode("utf-8"))
-        except (OSError, http.client.HTTPException, ValueError, UnicodeDecodeError):
-            return None
-        finally:
-            conn.close()
-        return parsed if isinstance(parsed, dict) else None
-
-    def _write_state(self, links: list[str], expires_in: int) -> None:
-        now = int(time.time())
-        record = {
-            "mode": self.mode,
-            "links": links,
-            "created_at": now,
-            "expires_at": now + expires_in,
-        }
-        try:
-            ensure_private_dir(self.state_path.parent)
-            write_identity_state(self.state_path, record)
-        except OSError as exc:
-            print(
-                f"warning: cannot write pairing state {self.state_path}: {exc}",
-                file=sys.stderr,
-            )
-
-    def _write_qr(self, code: str, urls: Sequence[str]) -> None:
-        payload = build_pairing_qr_payload(code, urls)
-        try:
-            text = render_qr_text(payload)
-        except (ValueError, OSError) as exc:
-            print(
-                f"warning: cannot generate pairing QR code: {exc}",
-                file=sys.stderr,
-            )
-            return
-        try:
-            ensure_private_dir(self.qr_path.parent)
-            write_private_text(self.qr_path, text)
-        except OSError as exc:
-            print(
-                f"warning: cannot write pairing QR state {self.qr_path}: {exc}",
-                file=sys.stderr,
-            )
-
-    def _run(self) -> None:
-        try:
-            while not self._stop_event.is_set():
-                info = self._request_json("GET", "/api/info")
-                if info is None:
-                    if self._stop_event.wait(PAIR_POLL_INTERVAL):
-                        return
-                    continue
-                if self.mode == "remote":
-                    urls = public_server_urls(info)
-                    if not urls:
-                        if self._stop_event.wait(PAIR_REMOTE_POLL_INTERVAL):
-                            return
-                        continue
-                else:
-                    urls = list(self._lan_urls)
-                    if not urls:
-                        return
-                pair = self._request_json("POST", "/api/pair")
-                if pair is None:
-                    if self._stop_event.wait(PAIR_REMOTE_POLL_INTERVAL):
-                        return
-                    continue
-                code = pair.get("code")
-                expires_in = pair.get("expires_in")
-                if (
-                    not isinstance(code, str)
-                    or not PAIR_CODE_PATTERN.fullmatch(code)
-                    or not isinstance(expires_in, int)
-                    or isinstance(expires_in, bool)
-                    or expires_in <= 0
-                ):
-                    if self._stop_event.wait(PAIR_REMOTE_POLL_INTERVAL):
-                        return
-                    continue
-                links = build_pairing_links(urls, code)
-                if not links:
-                    return
-                self._write_state(links, expires_in)
-                self._write_qr(code, urls)
-                for link in links:
-                    print(f"Pairing link: {link}", file=sys.stderr)
-                return
-        except Exception as exc:  # noqa: BLE001  # pragma: no cover - daemon guard
-            print(
-                f"warning: pairing helper failed: {type(exc).__name__}: {exc}",
-                file=sys.stderr,
-            )
-        finally:
-            self._done.set()
 
 
 def write_file_nofollow(path: Path, text: str, mode: int = 0o600) -> None:
@@ -3505,8 +2809,7 @@ def build_pasta_command(
     ``-T`` forwards the sandbox's loopback to the host proxy port; ``-t``
     (with ``--host-lo-to-ns-lo``) publishes the sandbox server on the host
     loopback. Under ``--splice-only`` the publish target must stay loopback:
-    the LAN relay forwards from the host LAN address to ``publish_port`` and
-    the host-side pairing helper uses it directly for LAN/remote runs.
+    the LAN relay forwards from the host LAN address to ``publish_port``.
     """
     args = [
         pasta_bin,
@@ -3793,12 +3096,6 @@ def _start_slirp(
     return net_proc
 
 
-def remote_pair_enabled() -> bool:
-    """True when OPENCODE_SANDBOX_PAIRING_REMOTE opts into in-sandbox --remote."""
-    raw = os.environ.get("OPENCODE_SANDBOX_PAIRING_REMOTE", "")
-    return raw.strip().lower() in REMOTE_PAIR_TRUTHY
-
-
 def extend_allow_hosts(allow_hosts: list[str]) -> None:
     """Append the remote-pair hosts to a proxy allowlist (in place, deduped)."""
     for pattern in split_patterns(REMOTE_PAIR_ALLOW_HOSTS):
@@ -4023,7 +3320,9 @@ def main() -> int:
     )
     if net_mode == "proxy" and not allow_hosts:
         die("OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS must not be empty in proxy mode")
-    remote_pair = remote_pair_enabled()
+    pairing_mode = selected_pairing_mode()
+    remote_pair = pairing_mode == "remote"
+    lan_enabled = pairing_mode == "lan"
     if remote_pair and net_mode == "proxy":
         extend_allow_hosts(allow_hosts)
     extra_env_names = extra_passthrough_names()
@@ -4031,20 +3330,13 @@ def main() -> int:
     # Persistent identity and optional LAN surface (default-deny). `identity`
     # selects a scope; it never enables a surface on its own.
     identity_scope = selected_identity_scope()
-    lan_spec = parse_lan_spec(os.environ.get("OPENCODE_SANDBOX_PAIRING_LAN", "off"))
-    lan_enabled = lan_spec is not None
-    if lan_enabled and remote_pair:
-        die(
-            "OPENCODE_SANDBOX_PAIRING_REMOTE and OPENCODE_SANDBOX_PAIRING_LAN are "
-            "mutually exclusive"
-        )
     if lan_enabled and net_mode != "proxy":
         die(
-            "LAN access requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta "
-            "backend"
+            "pairing.mode=lan requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the "
+            "pasta backend"
         )
-    identity_active = (remote_pair or lan_enabled) and identity_scope != "off"
-    if (remote_pair or lan_enabled) and identity_scope == "off":
+    identity_active = pairing_mode != "off" and identity_scope != "off"
+    if pairing_mode != "off" and identity_scope == "off":
         print(
             "warning: OPENCODE_SANDBOX_PROJECT_IDENTITY=off disables persistence; "
             "clients cannot reconnect after this run",
@@ -4055,6 +3347,11 @@ def main() -> int:
         if lan_enabled
         else []
     )
+    lan_address: str | None = None
+    if lan_enabled:
+        lan_address = resolve_lan_address(
+            os.environ.get("OPENCODE_SANDBOX_PAIRING_LAN_ADDR", DEFAULT_LAN_ADDR)
+        )
     if remote_pair:
         if net_mode == "proxy":
             reach = (
@@ -4078,7 +3375,7 @@ def main() -> int:
             else "identity persistence is disabled for this run"
         )
         print(
-            "warning: OPENCODE_SANDBOX_PAIRING_REMOTE is enabled; the sandbox gets "
+            "warning: OPENCODE_SANDBOX_PAIRING_MODE=remote is enabled; the sandbox gets "
             f"a writable copy of the config directory and {reach}; {persistence}.",
             file=sys.stderr,
         )
@@ -4090,8 +3387,8 @@ def main() -> int:
         net_backend, net_bin = select_net_backend()
         if lan_enabled and net_backend != "pasta":
             die(
-                "LAN access requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta "
-                "backend"
+                "pairing.mode=lan requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the "
+                "pasta backend"
             )
         if net_backend == "slirp4netns":
             # Resolve once so the warning matches what is actually applied.
@@ -4115,36 +3412,6 @@ def main() -> int:
                     file=sys.stderr,
                 )
 
-    pair_command = len(sys.argv) > 1 and sys.argv[1] == "pair"
-    pair_available = not pair_command and (
-        lan_enabled
-        or (
-            remote_pair
-            and (net_mode == "host" or (net_mode == "proxy" and net_backend == "pasta"))
-        )
-    )
-    pair_state_path = SANDBOX_ROOT / PAIR_DIR_NAME / f"{project_key}.json"
-    pair_qr_path = SANDBOX_ROOT / PAIR_DIR_NAME / f"{project_key}-qr.txt"
-    if pair_available:
-        try:
-            ensure_private_dir(SANDBOX_ROOT / PAIR_DIR_NAME)
-            # Do not leave a stale/expired link from an earlier run readable.
-            remove_path(pair_state_path)
-            remove_path(pair_qr_path)
-        except OSError as exc:
-            die(f"cannot prepare pairing directory: {exc}")
-    elif (
-        remote_pair
-        and not pair_command
-        and net_mode == "proxy"
-        and net_backend != "pasta"
-    ):
-        print(
-            "warning: auto-pairing requires the pasta backend; no pairing "
-            "link will be generated for slirp4netns",
-            file=sys.stderr,
-        )
-
     for directory in (
         CONFIG_DIR,
         SHARE_DIR,
@@ -4163,7 +3430,7 @@ def main() -> int:
     sweep_stale_files(sandbox_state_dir, ("service-config-*.json", ".net-sync-*"))
     sweep_stale_dirs(sandbox_state_dir, "config-*")
 
-    # Identity store: only for an explicitly enabled surface (remote_pair or
+    # Identity store: only for an explicitly enabled pairing mode (remote or
     # lan) with a persistence scope other than `off`. Default runs create
     # nothing and take no lock.
     identity_dir: Path | None = None
@@ -4199,12 +3466,6 @@ def main() -> int:
             except OSError as exc:
                 die(f"cannot prepare the OpenTunnel identity dir: {exc}")
 
-    lan_address: str | None = None
-    if lan_enabled:
-        if lan_spec is None:  # lan_enabled implies a spec; fail closed anyway
-            die("internal error: LAN enabled without a parsed spec")
-        lan_address = resolve_lan_address(lan_spec)
-
     opencode_bin = shutil.which("opencode")
     if not opencode_bin:
         die("opencode not found in PATH")
@@ -4213,8 +3474,8 @@ def main() -> int:
     if not bwrap_bin:
         die("bwrap not found in PATH (bubblewrap package)")
 
-    # Port policy: env > port inside `pairing.lan` > YAML `network.port` > auto-claim. The
-    # target of the first-claim write-back depends on the identity scope.
+    # Port policy: env > YAML `network.port` > auto-claim. The target of the
+    # first-claim write-back depends on the identity scope.
     user_cfg: dict[str, str] = {}
     project_cfg: dict[str, str] = {}
     if identity_active:
@@ -4243,24 +3504,7 @@ def main() -> int:
                 f"invalid OPENCODE_SANDBOX_NETWORK_PORT: {effective_port_raw} "
                 "(expected 1-65535)"
             )
-    lan_port = lan_spec.port if lan_spec is not None else None
-    if (
-        lan_port is not None
-        and configured_port is not None
-        and configured_port != lan_port
-    ):
-        if env_port_raw:
-            source = "OPENCODE_SANDBOX_NETWORK_PORT"
-        elif project_cfg.get("network.port") == effective_port_raw:
-            source = str(project_dir / CONFIG_FILE_NAME)
-        elif user_cfg.get("network.port") == effective_port_raw:
-            source = str(HOME / ".config/opencode-sandbox" / CONFIG_FILE_NAME)
-        else:
-            source = "the configured port"
-        die(f"port {lan_port} in lan conflicts with {source}={configured_port}")
-    if lan_port is not None:
-        sandbox_port = lan_port
-    elif configured_port is not None:
+    if configured_port is not None:
         sandbox_port = configured_port
     else:
         picked = pick_port()
@@ -4268,7 +3512,7 @@ def main() -> int:
             die("could not allocate a free sandbox port")
         sandbox_port = picked
 
-    if identity_active and lan_port is None and not effective_port_raw:
+    if identity_active and not effective_port_raw:
         target = (
             project_dir / CONFIG_FILE_NAME
             if identity_scope == "project"
@@ -4448,7 +3692,6 @@ def main() -> int:
 
     proxy: SandboxProxy | None = None
     lan_relay: LanRelay | None = None
-    pairing: PairingHelper | None = None
     publish_port: int | None = None
     run_dispatched = False
     seccomp_file: BinaryIO | None = None
@@ -4479,10 +3722,6 @@ def main() -> int:
             "/run/systemd/resolve",
             "/run/systemd/resolve",
         ]
-    if pair_available:
-        print(f"Pairing link file: {pair_state_path}", file=sys.stderr)
-        print(f"Pairing QR file: {pair_qr_path}", file=sys.stderr)
-
     try:
         # When the project config is absent, create an empty placeholder to
         # serve as a read-only mountpoint (so the workload cannot create the
@@ -4531,13 +3770,12 @@ def main() -> int:
             if proxy is None:
                 die("could not allocate a distinct proxy port")
             proxy_port = proxy.port
-            if lan_enabled or (remote_pair and net_backend == "pasta"):
+            if lan_enabled:
                 publish_port = pick_port(exclude=(sandbox_port, proxy_port))
                 if publish_port is None:
                     die("could not allocate a host-loopback publish port")
-            if lan_enabled:
-                if lan_address is None or publish_port is None:
-                    die("internal error: LAN relay needs an address and port")
+                if lan_address is None:
+                    die("internal error: LAN relay needs an address")
                 lan_log_path = proxy_dir / f"{project_key}.lan.log"
                 rotate_proxy_log(lan_log_path)
                 lan_relay = LanRelay(
@@ -4726,40 +3964,6 @@ def main() -> int:
             *(["--new-session"] if tty_mode == "isolated" else []),
             *command,
         ]
-        if pair_available:
-            if persisted_password is None:  # pairing needs a password; fail closed
-                die("internal error: pairing enabled without a password")
-            if lan_enabled:
-                if lan_address is None or publish_port is None:
-                    die("internal error: LAN pairing needs an address and port")
-                pairing = PairingHelper(
-                    "127.0.0.1",
-                    publish_port,
-                    persisted_password,
-                    pair_state_path,
-                    mode="lan",
-                    lan_urls=[
-                        f"http://{ip}:{sandbox_port}"
-                        for ip in lan_pairing_addresses(lan_address)
-                    ],
-                    qr_path=pair_qr_path,
-                )
-            else:
-                if net_mode == "host":
-                    connect_port = sandbox_port
-                else:
-                    if publish_port is None:
-                        die("internal error: remote pairing needs a publish port")
-                    connect_port = publish_port
-                pairing = PairingHelper(
-                    "127.0.0.1",
-                    connect_port,
-                    persisted_password,
-                    pair_state_path,
-                    mode="remote",
-                    qr_path=pair_qr_path,
-                )
-            pairing.start()
         if net_mode == "proxy":
             if not net_bin or go_host is None or net_log is None:
                 die("internal error: incomplete proxy configuration")
@@ -4835,8 +4039,6 @@ def main() -> int:
                     "OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1 to re-pair)",
                     file=sys.stderr,
                 )
-        if pairing is not None:
-            pairing.stop()
         if lan_relay is not None:
             lan_relay.stop()
         if proxy is not None:

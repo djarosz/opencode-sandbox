@@ -11,17 +11,18 @@ README and sample config.
 
 ## 1. Summary
 
-`opencode-sandbox` currently creates a new server identity on every run: a new
-random password, a new random port, and (for `remote_pair`) a temporary
+`opencode-sandbox` previously created a new server identity on every run: a new
+random password, a new random port, and (for remote pairing) a temporary
 writable config copy and a temporary OpenTunnel identity. A client that paired
-with run N can never reconnect to run N+1.
+with run N could never reconnect to run N+1.
 
 This feature makes the following survive across runs:
 
 - the sandbox-only server **password**;
 - the **OpenTunnel identity** (key, certificate, hostname, route) when
-  `remote_pair` is enabled;
-- the **LAN endpoint** (address/port/password) when LAN access is enabled;
+  `pairing.mode: remote` is enabled;
+- the **LAN endpoint** (address/port/password) when `pairing.mode: lan` is
+  enabled;
 - the **desired port** from the config file, with an explicit write-back on
   first claim.
 
@@ -30,8 +31,9 @@ Two identity scopes are supported and selected by config:
 - `project` (**default**): one identity per project sandbox key.
 - `shared`: one identity shared by all projects; only one run at a time.
 
-Remote pairing and LAN access are **mutually exclusive surfaces**. Both keep
-using the existing outbound allowlisted proxy.
+Pairing mode (`pairing.mode`) is a single mutually exclusive selector:
+`off` (default), `remote`, or `lan`. Both active modes keep using the existing
+outbound allowlisted proxy.
 
 The design is **C1**: a new server process per run, but the same identity,
 credential, route and endpoint, so clients reconnect automatically. It does
@@ -50,22 +52,23 @@ explicitly enables a surface:
 - create the identity store, acquire the identity lock, claim/write a `port`
   into YAML, or persist a password.
 
-A surface is enabled only by one of:
+A surface is enabled only by:
 
-- `OPENCODE_SANDBOX_PAIRING_REMOTE=1` (remote), or
-- `OPENCODE_SANDBOX_PAIRING_LAN=<value>` (LAN),
+- `OPENCODE_SANDBOX_PAIRING_MODE=remote` (`pairing.mode: remote`), or
+- `OPENCODE_SANDBOX_PAIRING_MODE=lan` (`pairing.mode: lan`),
 
 set in the process environment, the user config
 `~/.config/opencode-sandbox/opencode-sandbox.yaml`, or the project file
 `./opencode-sandbox.yaml` (which is bound read-only into the sandbox).
 
-`identity: project` is the default **scope**, not an enablement. Without a
-surface it is inert. `identity: shared` likewise. `identity: off` is an
-explicit opt-out of persistence even when a surface is enabled (with a
-reconnection warning).
+`project.identity` is the default **scope**, not an enablement. Without an
+active pairing mode it is inert. `project.identity: shared` likewise.
+`project.identity: off` is an explicit opt-out of persistence even when pairing
+is enabled (with a reconnection warning).
 
-No `0.0.0.0` bind is implicit: `lan` must explicitly be `0.0.0.0` (or an
-explicit LAN IP); `lan: auto` binds only the discovered private IPv4.
+No `0.0.0.0` bind is implicit: `pairing.lan_addr` must explicitly be `0.0.0.0`
+(or an explicit LAN IP); `pairing.lan_addr: private` binds only the discovered
+private IPv4, and the default `127.0.0.1` is loopback-only.
 
 ---
 
@@ -76,7 +79,7 @@ Four independent pieces are ephemeral today:
 | Piece | Current location | Current behaviour | Why reconnection fails |
 | --- | --- | --- | --- |
 | Server password | `CONFIG_DIR/service.json` (`~/.config/opencode/service.json`) | `write_sandbox_service_config()` generates `secrets.token_hex(32)` every run | Clients' saved credential is invalid next run |
-| Remote route / consent | same `service.json`: `remote.route`, `remoteAccepted` | `remote_pair` uses a per-run writable copy `config-<pid>` removed in `finally` | OpenTunnel hostname/route and consent are recreated every run |
+| Remote route / consent | same `service.json`: `remote.route`, `remoteAccepted` | `pairing.mode: remote` uses a per-run writable copy `config-<pid>` removed in `finally` | OpenTunnel hostname/route and consent are recreated every run |
 | Tunnel identity | `$XDG_DATA_HOME/opentunnel/<profile>/` → default `~/.local/share/opentunnel/default/` | `--tmpfs HOME` leaves it on ephemeral tmpfs; it is never bound | New key/cert/hostname every run; the old tunnel URL is dead |
 | Advertised endpoint | `service.json` `port` (and LAN has no ingress) | `pick_port()` picks 42000–49999; only `password` + `port` are written | Pairing URL/port changes every run |
 
@@ -101,9 +104,9 @@ Relevant current functions (names are stable; line numbers drift):
    - LAN: same address/port/password.
 2. Identity scope selectable by env or user YAML: `project` (default) or
    `shared`.
-3. LAN access on an explicit address or `auto`, using the host loopback
-   publish and a host-side relay, **without weakening** the proxy-only egress
-   model.
+3. LAN access on an explicit address, `private`, or a DNS hostname resolved to
+   IPv4 against `pairing.lan_addr`, using the host loopback publish and a
+   host-side relay, **without weakening** the proxy-only egress model.
 4. Explicit, reviewable file formats and paths; no hidden state.
 5. Fail closed on ambiguity, lock contention, unsafe files, or unsupported
    network modes.
@@ -123,7 +126,7 @@ Relevant current functions (names are stable; line numbers drift):
 - **identity**: the persisted state that makes a client reconnect: password,
   OpenTunnel key/cert/route, and the desired port/endpoint.
 - **scope**: `project-<key>` or `shared`.
-- **surface**: the exposure mode: `remote` (`remote_pair`) or `lan`.
+- **surface**: the exposure mode selected by `pairing.mode`: `remote` or `lan`.
 - **desired port**: the port stored in config, as opposed to the port used for
   one run.
 - **per-run service file**: the `service.json` written for the current run and
@@ -215,10 +218,10 @@ Verified with a throwaway `HOME` and the real background service:
 - `server.info().urls` advertises that public URL once the tunnel connects;
   `opencode pair --remote` waits for it.
 - `remote !== undefined` already implies consent in the pair code.
-- The launcher auto-pairs host-side by calling `GET /api/info` then
-  `POST /api/pair` (Basic auth `opencode:<sandbox password>`) against the
-  loopback-published sandbox server and printing/writing
-  `<url>/auth/connect/<code>` (single-use, expires in ~5 minutes).
+- Pairing is performed inside the sandboxed opencode TUI via `/terminal`:
+  `opencode pair --remote` for remote mode, or
+  `opencode pair --url http://<lan_addr>:<port>` for LAN mode. The launcher
+  does not create pairing links, QR codes or pairing state files host-side.
 
 ### 5.5 OpenTunnel identity storage
 
@@ -249,14 +252,18 @@ A `flock` file descriptor held by the launcher is **not** inherited by
 `subprocess.Popen` children. The sandbox cannot keep the identity lock after
 the launcher exits. Do not add the lock fd to `pass_fds`.
 
-### 5.8 `auto` LAN address discovery
+### 5.8 `private` LAN address discovery
 
-- Default-route IPv4 is the right first choice; in the test environment it was
-  the Wi-Fi address, not docker/virbr.
+- `pairing.lan_addr: private` reuses the discovered private IPv4 LAN address:
+  default-route IPv4 is the first choice; in
+  the test environment it was the Wi-Fi address, not docker/virbr.
 - `lo` may carry a private IPv4 (e.g. `192.168.168.168/32`). Exclude interface
   `lo` by name, not only `127.0.0.0/8`.
 - Private candidates on docker/virbr must lose to the default-route address.
-- If no private non-`lo` IPv4 exists, fail closed.
+- If no private non-`lo` IPv4 exists, fail closed with a warning.
+- Other `lan_addr` values are IPv4 literals or DNS hostnames resolved to IPv4
+  (resolution failure warns and exits non-zero before startup); the resolved
+  address must pass a bindability probe.
 
 ---
 
@@ -266,44 +273,47 @@ the launcher exits. Do not add the lock fd to `pass_fds`.
 
 | Env | YAML | Values | Default |
 | --- | --- | --- | --- |
-| `OPENCODE_SANDBOX_PROJECT_IDENTITY` | `identity` | `project`, `shared`, `off` | `project` |
-| `OPENCODE_SANDBOX_PAIRING_LAN` | `lan` | `off`, `auto`, `auto:<port>`, `<ipv4>`, `<ipv4>:<port>`, `0.0.0.0[:<port>]` | `off` |
-| `OPENCODE_SANDBOX_PAIRING_LAN_CORS` | `lan_cors` | list of origins, or space/comma-separated string | empty |
+| `OPENCODE_SANDBOX_PAIRING_MODE` | `pairing.mode` | `off`, `remote`, `lan` | `off` |
+| `OPENCODE_SANDBOX_PAIRING_LAN_ADDR` | `pairing.lan_addr` | `<ipv4>`, `private`, `<hostname>` | `127.0.0.1` |
+| `OPENCODE_SANDBOX_PAIRING_LAN_CORS` | `pairing.lan_cors` | list of origins, or space/comma-separated string | empty |
+| `OPENCODE_SANDBOX_PROJECT_IDENTITY` | `project.identity` | `project`, `shared`, `off` | `project` |
 | `OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET` | — | `1` | unset |
 
-Add all three env-mapped keys to `CONFIG_KEY_ENV`. There is no project-key
+Add all env-mapped keys to `CONFIG_KEY_ENV`. There is no project-key
 restriction (`PROJECT_CONFIG_KEYS` is removed): the project file accepts every
 key, including these. `identity_reset` is env-only and is not a YAML key (a
-YAML occurrence is an unknown-key error).
+YAML occurrence is an unknown-key error). The removed pairing keys and
+environment variables are not accepted, remapped or migrated; stale YAML keys
+fail as unknown keys.
 
-Both surfaces default to off. `identity` is a **scope selector**, not an
-enablement: it has no effect unless `remote_pair` or `lan` is explicitly
-enabled. The project-local file can enable either surface; it is bound
-read-only into the sandbox and must not move the shared endpoint (rule 8).
+Pairing defaults to `off`. `project.identity` is a **scope selector**, not an
+enablement: it has no effect unless `pairing.mode` is `remote` or `lan`. The
+project-local file can enable either surface; it is bound read-only into the
+sandbox and must not move the shared endpoint (rule 8).
 
 ### 6.2 Validation rules (all fatal)
 
-0. Neither `remote_pair` nor `lan` is enabled: do not create the identity
-   store, acquire the identity lock, start a relay, start a tunnel, claim a
-   port, or write YAML. This is the default posture (§1.1).
-1. Unknown `identity` value.
-2. `lan` is set (not `off`) and `remote_pair` is truthy: **choose one surface**.
-3. `lan` is set and `net` is not `proxy`.
-4. `lan` is set and the selected backend is not `pasta` (including forced
-   `slirp4netns`; `auto` resolves to `pasta` or dies earlier).
-5. `lan` has an unsupported address (hostname, IPv6, `localhost`, unbindable
-   IPv4). `0.0.0.0` is allowed.
-6. `lan` includes a port and it conflicts with `OPENCODE_SANDBOX_NETWORK_PORT` or a
-   `port` in the applicable config file (different value).
-7. `lan: auto` and no private non-`lo` IPv4 can be found.
-8. `identity=shared` and a **project** file sets `port`: ignore that value
-   with a warning. A project file must never move the shared endpoint; the
-   shared port comes from the user file or environment.
-9. Identity state is corrupt: bad JSON, wrong types, bad password shape, bad
+0. `pairing.mode: off`: do not create the identity store, acquire the identity
+   lock, start a relay, start a tunnel, claim a port, or write YAML. This is the
+   default posture (§1.1).
+1. Unknown `pairing.mode` or `project.identity` value.
+2. `pairing.mode: lan` and `network.mode` is not `proxy`.
+3. `pairing.mode: lan` and the selected network backend is not `pasta`
+   (including forced `slirp4netns`; `pasta` is the default and there is no
+   `auto` backend value).
+4. `pairing.lan_addr` (only resolved when `pairing.mode: lan`) is an invalid
+   address, an unbindable IPv4/bind result, `private` with no private non-`lo`
+   IPv4, or a hostname with no IPv4 DNS result. Resolution failures print a
+   `warning:` on stderr and exit non-zero before the proxy, relay and sandbox
+   start. `0.0.0.0` is allowed.
+5. `project.identity=shared` and a **project** file sets `network.port`: ignore
+   that value with a warning. A project file must never move the shared
+   endpoint; the shared port comes from the user file or environment.
+6. Identity state is corrupt: bad JSON, wrong types, bad password shape, bad
    route shape, or symlinked path. Fail with a reset hint; do not silently
    regenerate.
-10. `identity=off` is allowed with `remote_pair`/`lan`, but warn that clients
-    cannot reconnect (no persistence).
+7. `project.identity=off` is allowed with `pairing.mode` remote/lan, but warn
+   that clients cannot reconnect (no persistence).
 
 ### 6.3 Precedence and project restrictions
 
@@ -323,23 +333,28 @@ happens host-side before the sandbox starts.
 
 ```yaml
 # ~/.config/opencode-sandbox/opencode-sandbox.yaml
-identity: shared
-lan: auto
-lan_cors:
-  - http://192.168.1.50:3000
-  - https://phone.example
+project:
+  identity: shared
+pairing:
+  mode: lan
+  lan_addr: private
+  lan_cors:
+    - http://192.168.1.50:3000
+    - https://phone.example
 ```
 
 ```sh
-# Per-project identity, explicit LAN endpoint
+# Per-project identity, explicit LAN endpoint and port
 OPENCODE_SANDBOX_PROJECT_IDENTITY=project \
-OPENCODE_SANDBOX_PAIRING_LAN=192.168.1.10:42000 \
+OPENCODE_SANDBOX_PAIRING_MODE=lan \
+OPENCODE_SANDBOX_PAIRING_LAN_ADDR=192.168.1.10 \
+OPENCODE_SANDBOX_NETWORK_PORT=42000 \
 opencode-sandbox run "..."
 
-# Remote persistence, reset first
-OPENCODE_SANDBOX_PAIRING_REMOTE=1 \
+# Remote persistence, reset first (pair inside the TUI via /terminal)
+OPENCODE_SANDBOX_PAIRING_MODE=remote \
 OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1 \
-opencode-sandbox pair --remote
+opencode-sandbox run "..."
 ```
 
 ---
@@ -351,7 +366,7 @@ opencode-sandbox pair --remote
 ```
 ~/.local/state/opencode-sandbox/                 # 0700 (SANDBOX_ROOT)
 ├── <project_key>/                               # existing per-project state
-│   ├── config-<pid>/                            # remote_pair writable copy (ephemeral)
+│   ├── config-<pid>/                            # pairing.mode:remote writable copy (ephemeral)
 │   ├── service-config-<pid>.json                # per-run service file (non-pair)
 │   └── .net-sync-*
 ├── proxy/
@@ -373,7 +388,7 @@ opencode-sandbox pair --remote
 - Only `opentunnel/` is exposed to the sandbox, bound over
   `$HOME/.local/share/opentunnel`.
 - The per-run service file remains where it is today (`config-<pid>/service.json`
-  in `remote_pair` mode, `service-config-<pid>.json` otherwise).
+  in `pairing.mode: remote` mode, `service-config-<pid>.json` otherwise).
 - Do not sweep `identity/`. Existing sweeps only look inside `<project_key>/`.
 
 ### 7.2 Persisted `service.json` format
@@ -418,7 +433,7 @@ Launcher-owned, written atomically, mode `0600`:
 - `identity=project` → `identity/project-<project_key>/`.
 - `identity=shared` → `identity/shared/`.
 - `identity=off` → no identity dir, no lock, no persistence; current random
-  per-run behaviour. Warn when `remote_pair`/`lan` is enabled.
+  per-run behaviour. Warn when `pairing.mode` is `remote` or `lan`.
 
 The effective `project_key` is `project_key_from_env()`; a custom
 `OPENCODE_SANDBOX_PROJECT_KEY` therefore gets an independent project identity.
@@ -459,18 +474,16 @@ The effective `project_key` is `project_key_from_env()`; a custom
 
 ```
 OPENCODE_SANDBOX_NETWORK_PORT (env)
-  > explicit port inside `lan`
-  > port: in the applicable YAML
+  > network.port in the applicable YAML
   > auto-claim
 ```
 
-- If `lan` carries a port and `OPENCODE_SANDBOX_NETWORK_PORT`/`port` carries a
-  different value → fatal.
-- If `lan` carries a port, it is both the in-sandbox server port and the host
-  relay port. The publish port is separate.
-- If `lan` has no port, use the normal port resolution; on auto-claim write
-  `port:` (not a port inside `lan`).
-- `port: auto` is not supported. Absence means auto.
+- The port comes only from `OPENCODE_SANDBOX_NETWORK_PORT` / `network.port`
+  or auto-claim; it is not configured through the pairing address setting.
+- In LAN mode the port is both the in-sandbox server port and the host relay
+  port. The publish port is separate.
+- On auto-claim write `network.port:` (grouped config).
+- `network.port: auto` is not supported. Absence means auto.
 
 ### 9.2 First-claim write-back
 
@@ -483,16 +496,17 @@ Write-back target (confirmed):
 
 Rules:
 
-- Claim only when identity is active, no env port, no `lan` port, and the
-  target file has no `port`.
-- Read the target with `O_NOFOLLOW`; parse it; if `"port"` is present, do
-  nothing. A duplicate key is fatal at parse time.
+- Claim only when identity is active, no env port, and the target file has no
+  `network.port`.
+- Read the target with `O_NOFOLLOW`; parse it; if `"network.port"` is present,
+  do nothing. A duplicate key is fatal at parse time.
 - Append only, preserving existing text/comments:
 
   ```yaml
   # Added by opencode-sandbox: persistent sandbox port.
   # Remove or change this value to claim a different port.
-  port: 42000
+  network:
+    port: 42000
   ```
 
 - Use a temp file in the same directory, `fsync`, `os.replace`; preserve the
@@ -502,7 +516,8 @@ Rules:
   - LAN: fatal (the endpoint cannot be made stable).
   - Remote-only: warn and continue (the public tunnel hostname is stable; the
     local port may vary).
-- `OPENCODE_SANDBOX_NETWORK_PORT` or an existing `port` never rewrites the file.
+- `OPENCODE_SANDBOX_NETWORK_PORT` or an existing `network.port` never rewrites
+  the file.
 - A re-pick (§9.3) never rewrites the file. The desired port can be reclaimed
   on a later run. To make a re-pick persistent, the user edits the value or
   removes the line to claim a new one.
@@ -603,7 +618,7 @@ After the sandboxed process exits and before deleting the per-run config copy:
 
 ### 11.1 Start
 
-- `remote_pair` must be truthy; extend the allowlist with
+- `pairing.mode` must be `remote`; extend the allowlist with
   `REMOTE_PAIR_ALLOW_HOSTS` as today.
 - Bind `identity/<scope>/opentunnel` over `$HOME/.local/share/opentunnel`
   (writable).
@@ -628,8 +643,9 @@ tunnel identity have separate lifecycles:
    in the bound `opentunnel/` directory if absent). With `identity: off`, use a
    fresh per-run label and ephemeral tunnel identity.
 5. `remoteAccepted`: inject the persisted value when present, defaulting true.
-   `remote_pair=1` remains the launcher gate. Offline mode cannot reach the
-   relay; slirp4netns has no host-loopback publish for auto-pairing.
+   `pairing.mode: remote` remains the launcher gate. Offline mode cannot reach
+   the relay. Pairing is done inside the sandbox via `/terminal` and
+   `opencode pair --remote`; no host-loopback publish is required for pairing.
 
 ### 11.3 Exit
 
@@ -652,13 +668,14 @@ tunnel identity have separate lifecycles:
 
 ### 11.5 Consent and revocation
 
-- `remote_pair=1` is the launcher-level opt-in. Once a route is persisted,
-  OpenTunnel can re-establish automatically on later runs.
-- Setting `remote_pair=0` stops the tunnel (allowlist not extended, identity
+- `pairing.mode: remote` is the launcher-level opt-in. Once a route is
+  persisted, OpenTunnel can re-establish automatically on later runs.
+- Setting `pairing.mode: off` stops the tunnel (allowlist not extended, identity
   not injected) but keeps the persisted identity for later.
 - `identity_reset` revokes the identity and the route.
-- Update the `remote_pair` warning to say that the password, tunnel identity,
-  hostname/route and endpoint persist across runs.
+- The remote warning names `OPENCODE_SANDBOX_PAIRING_MODE=remote` and says that
+  the password, tunnel identity, hostname/route and endpoint persist across
+  runs.
 
 ---
 
@@ -666,18 +683,24 @@ tunnel identity have separate lifecycles:
 
 ### 12.1 Address resolution
 
-- `lan: off` → no relay, no LAN.
-- `lan: auto` → resolve:
-  1. default-route IPv4 via a UDP socket `connect()` to a documentation
-     address and `getsockname()`; accept only RFC1918 and only if the interface
-     is not `lo`;
-  2. otherwise the first RFC1918 IPv4 on a non-`lo` interface;
-  3. otherwise `die`.
-- `auto` is **dynamic**: do not write the resolved address back to YAML.
-- Explicit `<ipv4>` / `0.0.0.0`: validate by attempting `bind((addr, 0))`;
-  unbindable → `die`.
-- IPv6 and hostnames are rejected. `127.0.0.1` is allowed only for tests and
-  must warn (not a LAN address).
+- `pairing.mode` other than `lan` → no relay, no LAN.
+- `pairing.lan_addr` (resolved only when `pairing.mode: lan`):
+  - an IPv4 literal is used directly;
+  - `private` discovers the private non-`lo` IPv4:
+    1. default-route IPv4 via a UDP socket `connect()` to a documentation
+       address and `getsockname()`; accept only RFC1918 and only if the
+       interface is not `lo`;
+    2. otherwise the first RFC1918 IPv4 on a non-`lo` interface;
+    3. otherwise print a `warning:` and `die`;
+  - any other value is treated as a DNS hostname and resolved to an IPv4
+    address via `socket.getaddrinfo(..., AF_INET, SOCK_STREAM)`; resolution
+    failure or no IPv4 result prints a `warning:` on stderr and exits non-zero
+    before the proxy, relay and sandbox start.
+- `private` is **dynamic**: do not write the resolved address back to YAML.
+- The resolved address must pass a bindability probe by attempting
+  `bind((addr, 0))`; unbindable → `die`.
+- IPv6 is rejected. The default `127.0.0.1` is loopback-only (useful for
+  testing; LAN clients cannot connect).
 - `0.0.0.0` exposes on all interfaces; password-only exposure is accepted, but
   document the firewall/sniffing risk.
 
@@ -732,30 +755,20 @@ Keep `--splice-only`, `-4`, `-u none`, `-U none`, and the existing
 ### 12.5 Pairing
 
 Because the netns has only `lo`, the sandbox cannot advertise a LAN IP. The
-launcher prints the stable endpoint and creates the one-time link itself:
+launcher prints the stable endpoint(s) only; pairing is performed inside the
+sandboxed opencode TUI via `/terminal` with
+`opencode pair --url http://<lan_addr>:<port>`. No host-side pairing helper,
+one-time pairing links, QR codes or pairing state files exist.
 
 ```
-Pairing link file: ~/.local/state/opencode-sandbox/pair/<key>.json
 LAN: http://<ip>:<lan_port>
-Pairing link: http://<ip>:<lan_port>/auth/connect/<code>
 ```
 
-- For `auto` or an explicit IP: print that IP.
+- For `private` or an explicit IP: print that IP.
 - For `0.0.0.0`: print every private non-`lo` IPv4.
+- For a DNS hostname: print the resolved IPv4 address.
 - Mention `lan_cors` if browser clients are used.
-- A host-side daemon thread polls `GET /api/info` on the pasta-published
-  loopback port, calls `POST /api/pair` once, prints the link once on stderr,
-  and atomically writes `{"mode", "links", "created_at", "expires_at"}` (0600,
-  outside the sandbox state bind) to the pairing state file, plus a
-  terminal-scannable QR code of opencode's compact JSON payload
-  `{"code": ..., "urls": [...]}` to `<key>-qr.txt` (0600; Unicode half blocks,
-  4-module quiet border). The same helper
-  runs for `remote_pair`, waiting for a public tunnel URL in `/api/info`
-  (proxy mode publishes the sandbox loopback port with pasta; host mode uses
-  the server's host-loopback port).
-- The pair link is one-time and expires; the saved endpoint/password is what
-  persists. The launcher skips auto-pairing when the sandbox command itself is
-  `opencode pair ...`.
+- The saved endpoint and password are what persist across runs.
 
 ### 12.6 Auth, CORS, transport
 
@@ -776,16 +789,18 @@ Pairing link: http://<ip>:<lan_port>/auth/connect/<code>
 
 Normative order:
 
-1. `apply_sandbox_config(project_dir)`; parse/validate the new keys; enforce
-   surface exclusivity and LAN backend restrictions.
-2. If a surface is explicitly enabled (`remote_pair || lan`) and scope !=
-   `off`:
+1. `apply_sandbox_config(project_dir)`; parse/validate the new keys
+   (`pairing.mode` is one of `off|remote|lan`), and enforce LAN backend
+   restrictions (proxy mode + pasta).
+2. Resolve `pairing.lan_addr` (if `pairing.mode: lan`); resolution failure
+   warns and exits non-zero before starting any service.
+3. If a surface is explicitly enabled (`pairing.mode` remote or `lan`) and
+   scope != `off`:
    - resolve `identity_dir`;
    - `ensure_private_dir`;
    - acquire the scope lock (fail fast);
    - if `identity_reset`, remove `service.json` + `opentunnel/` (keep
      `.lock`) and recreate `opentunnel/`.
-3. Resolve the LAN address (if LAN).
 4. Resolve the port (§9.1); auto-claim/write-back (§9.2); apply the busy rule
    (§9.3).
 5. Load the persisted identity; derive/validate the remote route (§11.2).
@@ -846,11 +861,12 @@ delete it.
 ### 14.4 LAN exposure
 
 - Plain HTTP + Basic password; sniffable on the LAN.
-- `0.0.0.0` exposes on every network; prefer `auto` or an explicit LAN IP.
+- `0.0.0.0` exposes on every network; prefer `pairing.lan_addr: private` or an
+  explicit LAN IP.
 - The relay only forwards to the fixed sandbox port; it is not an open proxy.
 - The existing proxy allowlist still constrains outbound traffic. LAN ingress
   does not widen egress.
-- No remote and LAN at the same time.
+- `pairing.mode` selects at most one of remote and LAN at a time.
 
 ### 14.5 Shared scope
 
@@ -874,21 +890,24 @@ Use `die()` (stderr, exit 1) for all fatal cases. Suggested messages:
 
 - Identity lock busy:
   `another opencode-sandbox run holds the <scope> identity lock; ...`
-- Both surfaces:
-  `OPENCODE_SANDBOX_PAIRING_REMOTE and OPENCODE_SANDBOX_PAIRING_LAN are mutually exclusive`
+- Bad pairing mode:
+  `invalid OPENCODE_SANDBOX_PAIRING_MODE: <value> (expected off|remote|lan)`
 - LAN mode unsupported:
-  `LAN access requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta backend`
-- Bad LAN address:
-  `invalid OPENCODE_SANDBOX_PAIRING_LAN: <value> (expected off|auto|<ipv4>[:port]|0.0.0.0[:port])`
+  `pairing.mode=lan requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta backend`
+- LAN address resolution failure (with a preceding `warning:` line):
+  `invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: <value> (expected an IPv4 address, private, or a resolvable hostname)`
 - No private IPv4:
-  `OPENCODE_SANDBOX_PAIRING_LAN=auto found no private IPv4 LAN address; set it explicitly`
+  `warning: OPENCODE_SANDBOX_PAIRING_LAN_ADDR=private found no private IPv4 LAN address`
+  then `OPENCODE_SANDBOX_PAIRING_LAN_ADDR=private found no private IPv4 LAN address; set it explicitly`
+- Unbindable LAN address:
+  `invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: <value> (not bindable: <err>)`
 - LAN port busy:
-  `port <n> for LAN address <addr> is in use; stop the other process or change/remove port in <config>`
-- Port conflict:
-  `port <n> in lan conflicts with OPENCODE_SANDBOX_NETWORK_PORT=<m>`
+  `port <n> for LAN address <addr> is in use; stop the other process or change/remove port in the config (<err>)`
 - Claim failure:
   LAN: `cannot record the persistent port in <config>: <err>`
   remote: warn and continue.
+- Invalid network backend (including `auto`):
+  `invalid OPENCODE_SANDBOX_NETWORK_BACKEND: <value> (pasta|slirp4netns)`
 - Corrupt identity:
   `invalid identity state at <path>: <reason>; set OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1 to re-pair`
 - Remote identity missing with a stale route: warn and clear the route rather
@@ -900,13 +919,17 @@ Warnings go to stderr and must not leak the password or private key.
 
 ## 16. Compatibility
 
-- Plain runs (no `remote_pair`, no `lan`) are unchanged: random per-run
+- Plain runs (`pairing.mode: off`, the default) are unchanged: random per-run
   password/port, no identity dir, no lock, no YAML write.
-- `remote_pair` behaviour changes: password/port/route/tunnel identity
+- `pairing.mode: remote` behaviour changes: password/port/route/tunnel identity
   persist; a second concurrent run of the same project (or any run in shared
   scope) fails fast. Document the escape hatches:
   `OPENCODE_SANDBOX_PROJECT_KEY=<other>` for an independent identity, or
   `OPENCODE_SANDBOX_PROJECT_IDENTITY=off` for a non-persistent session.
+- The removed pairing settings and environment variables have no aliases or
+  migration; stale YAML keys fail as unknown keys.
+- Network backend defaults to `pasta`; `slirp4netns` is explicit opt-in and
+  the `auto` backend value is removed.
 - Existing users' first run after upgrade creates a fresh identity; clients
   re-pair once, then persist.
 - The opencode service config schema and the OpenTunnel storage path are
@@ -924,23 +947,28 @@ Warnings go to stderr and must not leak the password or private key.
 
 Default posture:
 
-- a plain run (no `remote_pair`, no `lan`) creates no identity dir, acquires
-  no lock, starts no relay, adds no OpenTunnel allowlist hosts, claims/writes
-  no YAML, and binds no host LAN port.
-- the project file accepts `identity`/`lan`/`lan_cors` (all keys) and is bound
-  read-only into the sandbox; a surface can be enabled from it.
-- `identity` alone (with no surface) is inert.
+- a plain run (`pairing.mode: off`) creates no identity dir, acquires no lock,
+  starts no relay, adds no OpenTunnel allowlist hosts, claims/writes no YAML,
+  and binds no host LAN port.
+- the project file accepts `pairing.mode`/`pairing.lan_addr`/`pairing.lan_cors`
+  (all keys) and is bound read-only into the sandbox; a surface can be enabled
+  from it.
+- `project.identity` alone (with no active pairing mode) is inert.
 
 Configuration:
 
-- `identity` parsing/default/unknown value.
-- `lan` parsing: `off`, `auto`, `auto:<port>`, IP, IP:port, `0.0.0.0`.
-- mutual exclusion with `remote_pair`.
+- `pairing.mode` parsing: default `off`, valid `off|remote|lan`, invalid value
+  rejected.
+- `pairing.lan_addr`: default `127.0.0.1`, IPv4 literal, `private`, mocked DNS
+  resolution, mocked resolution failure warning/fail-fast, bind failure.
+- stale legacy pairing YAML keys rejected as unknown; removed pairing
+  environment variables are not remapped.
 - LAN rejected for offline/host/slirp.
-- project file accepts every key (`identity`/`lan`/`lan_cors` included) and is
-  bound read-only; allows `port`.
+- project file accepts every key and is bound read-only; allows
+  `network.port`.
 - invalid CORS origins.
 - `identity_reset` env-only.
+- host-side pairing link/QR/state helpers are removed (no tests/imports).
 
 Identity store:
 
@@ -954,13 +982,13 @@ Identity store:
 
 Port policy:
 
-- env > `lan` port > YAML `port` > pick.
+- env > YAML `network.port` > pick.
 - initial claim appends to project file (project scope) / user file (shared).
-- claim preserves comments/keys; duplicate `port` is not appended.
-- no write when env/`lan`/existing `port` is present.
+- claim preserves comments/keys; duplicate `network.port` is not appended.
+- no write when env or an existing `network.port` is present.
 - claim failure: LAN die, remote warn.
 - re-pick does not modify YAML; next run reclaims the desired port.
-- shared mode ignores a project-file `port` with a warning.
+- shared mode ignores a project-file `network.port` with a warning.
 - port/publish/proxy/lan distinctness.
 
 Service config:
@@ -981,8 +1009,9 @@ Pasta/relay:
   `--host-lo-to-ns-lo`, `--splice-only` still present).
 - `LanRelay`: byte round-trip to a fake upstream; connection cap; idle
   timeout; upstream failure/retry; stop; bind failure.
-- `auto` address discovery: default-route private, fallback, no-private die,
-  `lo` exclusion.
+- `private` address discovery: default-route private, fallback, no-private
+  die, `lo` exclusion; DNS hostname resolution and failure warning; bind
+  failure.
 
 ### 17.2 E2E (opt-in, `OPENCODE_SANDBOX_E2E=1`)
 
@@ -1051,8 +1080,9 @@ These need a real runtime check before or during implementation:
    `opentunnel/` identity + stable `remote.route` label yields the same public
    URL (`<route>.<tunnel-hostname>`) and the tunnel re-establishes. This is
    network-dependent; use a controlled test or a manual run.
-2. **Real `pair --url` through the relay**: confirm the one-time link works
-   with the LAN URL and the client can connect.
+2. **Real `pair --url` through the relay**: confirm `opencode pair --url
+   http://<lan_addr>:<port>` works inside the sandbox through the relay and the
+   client can connect.
 3. **Proxy inheritance**: confirm the background service uses
    `HTTPS_PROXY`/`NO_PROXY` from the process env. If not, inject
    `service.json.env` with the per-run proxy URL; this requires starting the
@@ -1098,7 +1128,7 @@ These need a real runtime check before or during implementation:
 | `/api` without auth / Basic with password | `401` / passes |
 | `pair --remote --url` | rejected |
 | Lock fd held by parent, child `sleep` | not inherited |
-| `lan: auto` default-route selection | private Wi-Fi IP; excludes `lo`, docker, virbr |
+| `lan_addr: private` default-route selection | private Wi-Fi IP; excludes `lo`, docker, virbr |
 
 ## Appendix B: opencode paths and schema (2.6.7)
 
@@ -1109,6 +1139,6 @@ These need a real runtime check before or during implementation:
   `hostname`, `port`, `password`, `cors` (array), `env` (record).
 - Pair semantics: `--url` accepts an HTTP(S) URL/host; `--remote` waits for a
   server URL whose hostname equals `<remote.route>.<tunnel-hostname>`; `remote`
-  implies consent. `POST /api/pair` returns `{code, expires_in}` and links are
-  `<url>/auth/connect/<code>`.
+  implies consent. Pairing is run inside the sandbox via `/terminal`; the
+  launcher does not call `POST /api/pair` or create pairing links host-side.
 - Default server bind: `127.0.0.1`.

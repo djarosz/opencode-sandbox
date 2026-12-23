@@ -24,11 +24,9 @@ success" once the fix lands).
 from __future__ import annotations
 
 import asyncio
-import base64
-import http.server
+import hashlib
 import importlib.machinery
 import importlib.util
-import hashlib
 import io
 import json
 import os
@@ -1002,7 +1000,7 @@ class SelectNetBackendTest(unittest.TestCase):
 
         return fake
 
-    def test_default_backend_is_auto(self) -> None:
+    def test_default_backend_is_pasta(self) -> None:
         env = dict(os.environ)
         env.pop("OPENCODE_SANDBOX_NETWORK_BACKEND", None)
         with mock.patch.dict(os.environ, env, clear=True):
@@ -1013,23 +1011,10 @@ class SelectNetBackendTest(unittest.TestCase):
                     sandbox.select_net_backend(), ("pasta", "/usr/bin/pasta")
                 )
 
-    def test_auto_prefers_pasta(self) -> None:
-        with mock.patch.dict(
-            os.environ, {"OPENCODE_SANDBOX_NETWORK_BACKEND": "auto"}, clear=False
-        ):
-            with mock.patch.object(
-                sandbox.shutil,
-                "which",
-                side_effect=self._which({"pasta", "slirp4netns"}),
-            ):
-                self.assertEqual(
-                    sandbox.select_net_backend(), ("pasta", "/usr/bin/pasta")
-                )
-
-    def test_auto_fails_closed_and_suggests_slirp4netns(self) -> None:
-        with mock.patch.dict(
-            os.environ, {"OPENCODE_SANDBOX_NETWORK_BACKEND": "auto"}, clear=False
-        ):
+    def test_default_backend_fails_closed_and_suggests_slirp4netns(self) -> None:
+        env = dict(os.environ)
+        env.pop("OPENCODE_SANDBOX_NETWORK_BACKEND", None)
+        with mock.patch.dict(os.environ, env, clear=True):
             with mock.patch.object(
                 sandbox.shutil, "which", side_effect=self._which({"slirp4netns"})
             ):
@@ -1039,6 +1024,21 @@ class SelectNetBackendTest(unittest.TestCase):
                         sandbox.select_net_backend()
         self.assertIn("pasta not found in PATH", stderr.getvalue())
         self.assertIn("OPENCODE_SANDBOX_NETWORK_BACKEND=slirp4netns", stderr.getvalue())
+
+    def test_auto_is_rejected(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"OPENCODE_SANDBOX_NETWORK_BACKEND": "auto"}, clear=False
+        ):
+            with mock.patch.object(
+                sandbox.shutil,
+                "which",
+                side_effect=self._which({"pasta", "slirp4netns"}),
+            ):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit):
+                        sandbox.select_net_backend()
+        self.assertIn("invalid OPENCODE_SANDBOX_NETWORK_BACKEND: auto", stderr.getvalue())
 
     def test_forced_pasta_does_not_fall_back(self) -> None:
         with mock.patch.dict(
@@ -1193,26 +1193,32 @@ class EgressFilterTest(unittest.TestCase):
         )
 
 
-class RemotePairTest(unittest.TestCase):
-    def test_truthy_values(self) -> None:
-        for value in ("1", "true", "TRUE", "Yes", "on", "  ON "):
-            with self.subTest(value=value):
-                with mock.patch.dict(
-                    os.environ, {"OPENCODE_SANDBOX_PAIRING_REMOTE": value}, clear=False
-                ):
-                    self.assertTrue(sandbox.remote_pair_enabled())
+class PairingModeTest(unittest.TestCase):
+    def test_default_mode_is_off(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(sandbox.selected_pairing_mode(), "off")
 
-    def test_falsy_values(self) -> None:
-        env = dict(os.environ)
-        env.pop("OPENCODE_SANDBOX_PAIRING_REMOTE", None)
-        with mock.patch.dict(os.environ, env, clear=True):
-            self.assertFalse(sandbox.remote_pair_enabled())
-        for value in ("0", "no", "false", "off", "", "2"):
+    def test_valid_modes(self) -> None:
+        for value in ("off", "remote", "lan"):
             with self.subTest(value=value):
                 with mock.patch.dict(
-                    os.environ, {"OPENCODE_SANDBOX_PAIRING_REMOTE": value}, clear=False
+                    os.environ, {"OPENCODE_SANDBOX_PAIRING_MODE": value}, clear=True
                 ):
-                    self.assertFalse(sandbox.remote_pair_enabled())
+                    self.assertEqual(sandbox.selected_pairing_mode(), value)
+
+    def test_invalid_modes_are_rejected(self) -> None:
+        for value in ("", "true", "1", "auto", "Remote"):
+            with self.subTest(value=value):
+                with mock.patch.dict(
+                    os.environ, {"OPENCODE_SANDBOX_PAIRING_MODE": value}, clear=True
+                ):
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.selected_pairing_mode()
+                    self.assertIn(
+                        "invalid OPENCODE_SANDBOX_PAIRING_MODE", stderr.getvalue()
+                    )
 
     def test_extend_allow_hosts_appends_and_deduplicates(self) -> None:
         hosts = ["example.com"]
@@ -1848,8 +1854,8 @@ class SandboxConfigTest(unittest.TestCase):
                 "  backend: slirp4netns\n"
                 "  allow_hosts: evil.example\n"
                 "pairing:\n"
-                "  remote: true\n"
-                "  lan: auto\n"
+                "  mode: lan\n"
+                "  lan_addr: private\n"
                 "  lan_cors: http://evil.example\n"
                 "project:\n"
                 "  key: other\n"
@@ -1865,8 +1871,8 @@ class SandboxConfigTest(unittest.TestCase):
                     "network.mode": "host",
                     "network.backend": "slirp4netns",
                     "network.allow_hosts": "evil.example",
-                    "pairing.remote": "true",
-                    "pairing.lan": "auto",
+                    "pairing.mode": "lan",
+                    "pairing.lan_addr": "private",
                     "pairing.lan_cors": "http://evil.example",
                     "project.key": "other",
                     "project.identity": "shared",
@@ -1898,7 +1904,7 @@ class SandboxConfigTest(unittest.TestCase):
             self.write_file(
                 path,
                 "pairing:\n"
-                "  remote: true\n"
+                "  mode: remote\n"
                 "runtime:\n"
                 "  seccomp: false\n"
                 "  extra_env: [EDITOR, PAGER]\n"
@@ -1910,7 +1916,7 @@ class SandboxConfigTest(unittest.TestCase):
             self.assertEqual(
                 sandbox.read_sandbox_config_file(path),
                 {
-                    "pairing.remote": "true",
+                    "pairing.mode": "remote",
                     "runtime.seccomp": "0",
                     "runtime.extra_env": "EDITOR PAGER",
                     "network.allow_hosts": "a.example b.example",
@@ -1928,6 +1934,9 @@ class SandboxConfigTest(unittest.TestCase):
         sample = SCRIPT.parent / "opencode-sandbox-sample.yaml"
         values = sandbox.read_sandbox_config_file(sample)
         self.assertEqual(set(values), set(sandbox.CONFIG_KEY_ENV))
+        self.assertEqual(values["network.backend"], "pasta")
+        self.assertEqual(values["pairing.mode"], "off")
+        self.assertEqual(values["pairing.lan_addr"], "127.0.0.1")
         self.assertEqual(
             sandbox.split_patterns(values["network.allow_hosts"]),
             sandbox.split_patterns(sandbox.DEFAULT_ALLOW_HOSTS),
@@ -1974,7 +1983,10 @@ class SandboxConfigTest(unittest.TestCase):
             "network: 5\n": "invalid config group 'network'",
             "project:\n  identity_reset: 1\n": "unknown config key 'project.identity_reset'",
             'network:\n  port: "42000"\n': "invalid value for 'network.port'",
-            "pairing:\n  remote: yes\n": "invalid value for 'pairing.remote'",
+            "pairing:\n  remote: true\n": "unknown config key 'pairing.remote'",
+            "pairing:\n  lan: auto\n": "unknown config key 'pairing.lan'",
+            "pairing:\n  mode: 1\n": "invalid value for 'pairing.mode'",
+            "pairing:\n  lan_addr: [1]\n": "invalid value for 'pairing.lan_addr'",
             "network:\n  allow_hosts: [1]\n": "invalid value for 'network.allow_hosts'",
             "network:\n  mode: true\n": "invalid value for 'network.mode'",
             "runtime:\n  seccomp: 0\n": "invalid value for 'runtime.seccomp'",
@@ -2376,7 +2388,7 @@ class BwrapArgvTest(unittest.TestCase):
         self.assertFalse(config.exists())
 
     def test_remote_pair_binds_a_writable_config_copy(self) -> None:
-        result = self.run_script({"OPENCODE_SANDBOX_PAIRING_REMOTE": "true"})
+        result = self.run_script({"OPENCODE_SANDBOX_PAIRING_MODE": "remote"})
         self.assertEqual(result.returncode, 0, result.stderr)
         config = str(self.home / ".config/opencode")
         binds = self.config_binds(self.argv())
@@ -2513,7 +2525,7 @@ class BwrapArgvTest(unittest.TestCase):
         )
         self.assertNotIn("--unshare-user", args)
 
-    def test_remote_pair_proxy_publishes_loopback_port(self) -> None:
+    def test_remote_proxy_does_not_publish_loopback_or_pair_files(self) -> None:
         pasta_stub = self.bin / "pasta"
         pasta_stub.write_text(PASTA_STUB, encoding="utf-8")
         pasta_stub.chmod(0o755)
@@ -2525,7 +2537,7 @@ class BwrapArgvTest(unittest.TestCase):
             {
                 "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
                 "OPENCODE_SANDBOX_NETWORK_BACKEND": "pasta",
-                "OPENCODE_SANDBOX_PAIRING_REMOTE": "1",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "remote",
                 "OPENCODE_SANDBOX_PROJECT_KEY": "remote-pub",
                 "OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS": "openrouter.ai",
                 "PASTA_ARGV_OUT": str(pasta_argv),
@@ -2533,18 +2545,12 @@ class BwrapArgvTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         args = pasta_argv.read_text(encoding="utf-8").splitlines()
-        self.assertIn("--host-lo-to-ns-lo", args)
-        publish = args[args.index("-t") + 1]
-        self.assertRegex(publish, r"^127\.0\.0\.1/\d+:\d+$")
-        self.assertIn(
-            f"Pairing link file: "
-            f"{self.home}/.local/state/opencode-sandbox/pair/remote-pub.json",
-            result.stderr,
-        )
-        self.assertIn(
-            f"Pairing QR file: "
-            f"{self.home}/.local/state/opencode-sandbox/pair/remote-pub-qr.txt",
-            result.stderr,
+        self.assertNotIn("--host-lo-to-ns-lo", args)
+        self.assertEqual(args[args.index("-t") + 1], "none")
+        self.assertNotIn("Pairing link", result.stderr)
+        self.assertNotIn("Pairing QR", result.stderr)
+        self.assertFalse(
+            (self.home / ".local/state/opencode-sandbox/pair").exists()
         )
 
     def test_extra_env_is_forwarded_only_when_requested(self) -> None:
@@ -3087,9 +3093,25 @@ class CliBehaviourTest(unittest.TestCase):
         )
 
     def test_remote_pair_warning_is_printed(self) -> None:
-        result = self.run_offline_with_stub({"OPENCODE_SANDBOX_PAIRING_REMOTE": "true"})
+        result = self.run_offline_with_stub({"OPENCODE_SANDBOX_PAIRING_MODE": "remote"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("OPENCODE_SANDBOX_PAIRING_REMOTE is enabled", result.stderr)
+        self.assertIn("OPENCODE_SANDBOX_PAIRING_MODE=remote is enabled", result.stderr)
+
+    def test_invalid_pairing_mode(self) -> None:
+        result = self.run_script(env={"OPENCODE_SANDBOX_PAIRING_MODE": "bogus"})
+        self.assert_dies(
+            result, "invalid OPENCODE_SANDBOX_PAIRING_MODE: 'bogus'"
+        )
+
+    def test_lan_settings_are_ignored_when_pairing_off(self) -> None:
+        result = self.run_offline_with_stub(
+            {
+                "OPENCODE_SANDBOX_PAIRING_LAN_ADDR": "missing.invalid",
+                "OPENCODE_SANDBOX_PAIRING_LAN_CORS": "not-an-origin",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("OPENCODE_SANDBOX_PAIRING_LAN_ADDR", result.stderr)
 
     def test_empty_allowlist_in_proxy_mode(self) -> None:
         result = self.run_script(
@@ -3098,7 +3120,8 @@ class CliBehaviourTest(unittest.TestCase):
         self.assert_dies(result, "OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS must not be empty")
 
     def test_missing_pasta_in_proxy_mode(self) -> None:
-        # auto fails closed and points at the slirp4netns opt-in.
+        # pasta is the default and fails closed, pointing at the slirp4netns
+        # opt-in.
         result = self.run_script(env={"OPENCODE_SANDBOX_NETWORK_MODE": "proxy"})
         self.assert_dies(result, "pasta not found in PATH")
         self.assertIn("OPENCODE_SANDBOX_NETWORK_BACKEND=slirp4netns", result.stderr)
@@ -3155,8 +3178,8 @@ class CliBehaviourTest(unittest.TestCase):
         self.assertNotIn("not found in PATH", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
-    def test_auto_does_not_implicitly_use_slirp4netns(self) -> None:
-        # Even with slirp4netns on PATH, auto must not select it implicitly.
+    def test_auto_backend_value_is_rejected(self) -> None:
+        # `auto` was removed; it is not an implicit slirp4netns selector.
         self.install_slirp_stub()
         result = self.run_script(
             env={
@@ -3165,9 +3188,9 @@ class CliBehaviourTest(unittest.TestCase):
                 "PATH": str(self.stub_bin),
             }
         )
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("OPENCODE_SANDBOX_NETWORK_BACKEND=slirp4netns", result.stderr)
-        self.assertNotIn("bwrap exited before starting", result.stderr)
+        self.assert_dies(
+            result, "invalid OPENCODE_SANDBOX_NETWORK_BACKEND: auto"
+        )
         self.assertFalse((self.root / "argv.txt").exists())
 
     def test_missing_opencode(self) -> None:
@@ -3365,24 +3388,17 @@ class CliBehaviourTest(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertFalse((self.root / "argv.txt").exists())
 
-    def test_lan_and_remote_pair_are_mutually_exclusive(self) -> None:
-        result = self.run_script(
-            env={
-                "OPENCODE_SANDBOX_NETWORK_MODE": "offline",
-                "OPENCODE_SANDBOX_PAIRING_REMOTE": "1",
-                "OPENCODE_SANDBOX_PAIRING_LAN": "auto",
-            }
-        )
-        self.assert_dies(result, "mutually exclusive")
-
     def test_lan_requires_proxy_mode(self) -> None:
         result = self.run_script(
             env={
                 "OPENCODE_SANDBOX_NETWORK_MODE": "offline",
-                "OPENCODE_SANDBOX_PAIRING_LAN": "auto",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
             }
         )
-        self.assert_dies(result, "LAN access requires OPENCODE_SANDBOX_NETWORK_MODE=proxy")
+        self.assert_dies(
+            result,
+            "pairing.mode=lan requires OPENCODE_SANDBOX_NETWORK_MODE=proxy",
+        )
 
     def test_lan_requires_the_pasta_backend(self) -> None:
         self.install_slirp_stub()
@@ -3390,11 +3406,27 @@ class CliBehaviourTest(unittest.TestCase):
             env={
                 "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
                 "OPENCODE_SANDBOX_NETWORK_BACKEND": "slirp4netns",
-                "OPENCODE_SANDBOX_PAIRING_LAN": "auto",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
                 "PATH": str(self.stub_bin),
             }
         )
-        self.assert_dies(result, "LAN access requires OPENCODE_SANDBOX_NETWORK_MODE=proxy")
+        self.assert_dies(
+            result,
+            "pairing.mode=lan requires OPENCODE_SANDBOX_NETWORK_MODE=proxy",
+        )
+
+    def test_lan_addr_bind_failure_exits_before_bwrap(self) -> None:
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
+                "OPENCODE_SANDBOX_PAIRING_LAN_ADDR": "192.0.2.1",
+                "PATH": str(self.stub_bin),
+            }
+        )
+        self.assert_dies(result, "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR")
+        self.assertIn("not bindable", result.stderr)
+        self.assertFalse((self.home / ".local/state/opencode-sandbox/identity").exists())
 
     def test_unknown_identity_scope_is_rejected(self) -> None:
         result = self.run_script(
@@ -3446,7 +3478,9 @@ class LanRunWiringTest(unittest.TestCase):
                 "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
                 "OPENCODE_SANDBOX_NETWORK_BACKEND": "pasta",
                 "OPENCODE_SANDBOX_PROJECT_KEY": "lan-key",
-                "OPENCODE_SANDBOX_PAIRING_LAN": f"127.0.0.1:{port}",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
+                "OPENCODE_SANDBOX_PAIRING_LAN_ADDR": "127.0.0.1",
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
                 "OPENCODE_SANDBOX_PAIRING_LAN_CORS": "http://192.168.1.50:3000",
                 "BWRAP_ARGV_OUT": str(self.argv_file),
                 "SERVICE_OUT": str(self.service_out),
@@ -3457,17 +3491,11 @@ class LanRunWiringTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"LAN: http://127.0.0.1:{port}", result.stderr)
-        pair_file = (
-            self.home
-            / ".local/state/opencode-sandbox/pair/lan-key.json"
-        )
-        self.assertIn(f"Pairing link file: {pair_file}", result.stderr)
-        self.assertIn(
-            f"Pairing QR file: {pair_file.with_name('lan-key-qr.txt')}",
-            result.stderr,
-        )
+        self.assertNotIn("Pairing link", result.stderr)
+        self.assertNotIn("Pairing QR", result.stderr)
         self.assertNotIn("opencode pair --url", result.stderr)
-        self.assertEqual(pair_file.parent.stat().st_mode & 0o777, 0o700)
+        pair_dir = self.home / ".local/state/opencode-sandbox/pair"
+        self.assertFalse(pair_dir.exists())
         data = json.loads(self.service_out.read_text(encoding="utf-8"))
         self.assertEqual(data["port"], port)
         self.assertEqual(data["cors"], ["http://192.168.1.50:3000"])
@@ -3480,11 +3508,10 @@ class LanRunWiringTest(unittest.TestCase):
         state = json.loads((identity / "service.json").read_text(encoding="utf-8"))
         self.assertEqual(state["password"], data["password"])
         self.assertRegex(data["password"], r"^[0-9a-f]{64}$")
-        # The explicit `lan` port must not be claimed into the project file.
+        # The explicit env port must not be claimed into the project file.
         self.assertFalse((self.project / "opencode-sandbox.yaml").exists())
 
-    def test_invalid_env_port_is_rejected_even_with_lan_port(self) -> None:
-        port = self.free_port()
+    def test_invalid_env_port_is_rejected(self) -> None:
         result = subprocess.run(
             [sys.executable, str(SCRIPT)],
             cwd=str(self.project),
@@ -3493,7 +3520,7 @@ class LanRunWiringTest(unittest.TestCase):
                 "PATH": str(self.bin),
                 "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
                 "OPENCODE_SANDBOX_NETWORK_BACKEND": "pasta",
-                "OPENCODE_SANDBOX_PAIRING_LAN": f"127.0.0.1:{port}",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
                 "OPENCODE_SANDBOX_NETWORK_PORT": "abc",
                 "BWRAP_ARGV_OUT": str(self.argv_file),
                 "SERVICE_OUT": str(self.service_out),
@@ -3506,9 +3533,11 @@ class LanRunWiringTest(unittest.TestCase):
         self.assertIn("invalid OPENCODE_SANDBOX_NETWORK_PORT: abc", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
-    def test_port_conflict_names_the_config_source(self) -> None:
+    def test_network_port_config_is_used_for_lan(self) -> None:
+        port = self.free_port()
         config = self.project / "opencode-sandbox.yaml"
-        config.write_text("network:\n  port: 43000\n", encoding="utf-8")
+        text = f"network:\n  port: {port}\n"
+        config.write_text(text, encoding="utf-8")
         result = subprocess.run(
             [sys.executable, str(SCRIPT)],
             cwd=str(self.project),
@@ -3517,15 +3546,19 @@ class LanRunWiringTest(unittest.TestCase):
                 "PATH": str(self.bin),
                 "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
                 "OPENCODE_SANDBOX_NETWORK_BACKEND": "pasta",
-                "OPENCODE_SANDBOX_PAIRING_LAN": "127.0.0.1:43001",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
+                "BWRAP_ARGV_OUT": str(self.argv_file),
+                "SERVICE_OUT": str(self.service_out),
             },
             capture_output=True,
             text=True,
             timeout=60,
         )
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn(str(config), result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"LAN: http://127.0.0.1:{port}", result.stderr)
+        self.assertEqual(config.read_text(encoding="utf-8"), text)
+        data = json.loads(self.service_out.read_text(encoding="utf-8"))
+        self.assertEqual(data["port"], port)
 
 
 class IdentityConfigTest(unittest.TestCase):
@@ -3612,46 +3645,143 @@ class TtyConfigTest(unittest.TestCase):
                 )
 
 
-class LanSpecTest(unittest.TestCase):
-    def test_parsed_values(self) -> None:
-        cases = {
-            "": None,
-            "off": None,
-            "auto": ("auto", None),
-            "auto:43000": ("auto", 43000),
-            "0.0.0.0": ("0.0.0.0", None),
-            "0.0.0.0:43000": ("0.0.0.0", 43000),
-            "127.0.0.1:43000": ("127.0.0.1", 43000),
-            "127.0.0.1": ("127.0.0.1", None),
-        }
-        for raw, expected in cases.items():
-            with self.subTest(raw=raw):
-                with redirect_stderr(io.StringIO()):
-                    spec = sandbox.parse_lan_spec(raw)
-                if expected is None:
-                    self.assertIsNone(spec)
-                else:
-                    assert spec is not None
-                    self.assertEqual((spec.address, spec.port), expected)
+class LanAddrTest(unittest.TestCase):
+    def fake_bind(self) -> tuple[mock.MagicMock, list[tuple[str, int]]]:
+        bound: list[tuple[str, int]] = []
+        sock = mock.MagicMock()
+        sock.bind.side_effect = lambda addr: bound.append(addr)
+        owner = mock.MagicMock()
+        owner.return_value.__enter__.return_value = sock
+        return owner, bound
 
-    def test_invalid_values_are_rejected(self) -> None:
-        for raw in (
-            "localhost",
-            "localhost:42000",
-            "::1",
-            "example.com:1234",
-            "192.168.1.5:0",
-            "192.168.1.5:70000",
-            "192.168.1.5:abc",
-            "auto:0",
-            "198.51.100.7",
-        ):
-            with self.subTest(raw=raw):
-                stderr = io.StringIO()
-                with redirect_stderr(stderr):
-                    with self.assertRaises(SystemExit):
-                        sandbox.parse_lan_spec(raw)
-                self.assertIn("invalid OPENCODE_SANDBOX_PAIRING_LAN", stderr.getvalue())
+    def test_default_is_loopback(self) -> None:
+        self.assertEqual(sandbox.DEFAULT_LAN_ADDR, "127.0.0.1")
+        with mock.patch.object(sandbox.socket, "socket") as sock_cls:
+            sock_cls.return_value.__enter__.return_value = mock.MagicMock()
+            self.assertEqual(
+                sandbox.resolve_lan_address(sandbox.DEFAULT_LAN_ADDR), "127.0.0.1"
+            )
+            sock_cls.return_value.__enter__.return_value.bind.assert_called_once_with(
+                ("127.0.0.1", 0)
+            )
+
+    def test_ip_literal_is_used_directly(self) -> None:
+        owner, bound = self.fake_bind()
+        with mock.patch.object(sandbox.socket, "socket", owner), mock.patch.object(
+            sandbox.socket, "getaddrinfo"
+        ) as getaddrinfo:
+            self.assertEqual(
+                sandbox.resolve_lan_address(" 127.0.0.1 "), "127.0.0.1"
+            )
+        getaddrinfo.assert_not_called()
+        self.assertEqual(bound, [("127.0.0.1", 0)])
+
+    def test_private_uses_discovered_lan_ip(self) -> None:
+        owner, bound = self.fake_bind()
+        with mock.patch.object(
+            sandbox, "discover_lan_ip", return_value="192.168.1.20"
+        ), mock.patch.object(sandbox.socket, "socket", owner):
+            self.assertEqual(
+                sandbox.resolve_lan_address("private"), "192.168.1.20"
+            )
+        self.assertEqual(bound, [("192.168.1.20", 0)])
+
+    def test_private_missing_warns_and_fails(self) -> None:
+        with mock.patch.object(sandbox, "discover_lan_ip", return_value=None):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.resolve_lan_address("private")
+        output = stderr.getvalue()
+        self.assertIn(
+            "warning: OPENCODE_SANDBOX_PAIRING_LAN_ADDR=private found no private IPv4 LAN address",
+            output,
+        )
+        self.assertIn("set it explicitly", output)
+
+    def test_hostname_resolves_ipv4(self) -> None:
+        owner, bound = self.fake_bind()
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.30", 0)),
+        ]
+        with mock.patch.object(
+            sandbox.socket, "getaddrinfo", return_value=infos
+        ) as getaddrinfo, mock.patch.object(sandbox.socket, "socket", owner):
+            self.assertEqual(
+                sandbox.resolve_lan_address("phone.example"), "192.168.1.30"
+            )
+        getaddrinfo.assert_called_once_with(
+            "phone.example", 0, family=socket.AF_INET, type=socket.SOCK_STREAM
+        )
+        self.assertEqual(bound, [("192.168.1.30", 0)])
+
+    def test_hostname_resolution_failure_warns_and_fails(self) -> None:
+        error = socket.gaierror(-2, "Name or service not known")
+        with mock.patch.object(
+            sandbox.socket, "getaddrinfo", side_effect=error
+        ), mock.patch.object(sandbox.socket, "socket") as sock_cls:
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.resolve_lan_address("missing.example")
+        output = stderr.getvalue()
+        self.assertIn(
+            "warning: cannot resolve OPENCODE_SANDBOX_PAIRING_LAN_ADDR="
+            "'missing.example' to an IPv4 address",
+            output,
+        )
+        self.assertIn(
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: 'missing.example'", output
+        )
+        sock_cls.assert_not_called()
+
+    def test_hostname_with_no_ipv4_warns_and_fails(self) -> None:
+        with mock.patch.object(sandbox.socket, "getaddrinfo", return_value=[]):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.resolve_lan_address("no-ipv4.example")
+        output = stderr.getvalue()
+        self.assertIn("resolved to no IPv4 address", output)
+        self.assertIn(
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: 'no-ipv4.example'", output
+        )
+
+    def test_ipv6_literal_is_rejected(self) -> None:
+        with mock.patch.object(sandbox.socket, "getaddrinfo") as getaddrinfo:
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.resolve_lan_address("::1")
+        self.assertIn(
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: '::1'", stderr.getvalue()
+        )
+        getaddrinfo.assert_not_called()
+
+    def test_empty_value_is_rejected(self) -> None:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                sandbox.resolve_lan_address("  ")
+        self.assertIn(
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: '  '", stderr.getvalue()
+        )
+
+    def test_unbindable_address_fails(self) -> None:
+        sock = mock.MagicMock()
+        sock.bind.side_effect = OSError("Cannot assign requested address")
+        owner = mock.MagicMock()
+        owner.return_value.__enter__.return_value = sock
+        with mock.patch.object(sandbox.socket, "socket", owner):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.resolve_lan_address("192.0.2.1")
+        output = stderr.getvalue()
+        self.assertIn(
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: '192.0.2.1'", output
+        )
+        self.assertIn("not bindable", output)
 
 
 class LanCorsTest(unittest.TestCase):
@@ -3752,7 +3882,7 @@ class LanAddressTest(unittest.TestCase):
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 with self.assertRaises(SystemExit):
-                    sandbox.resolve_lan_address(sandbox.LanSpec("auto", None))
+                    sandbox.resolve_lan_address("private")
         self.assertIn("found no private IPv4 LAN address", stderr.getvalue())
 
 
@@ -4199,262 +4329,6 @@ class PastaLanArgsTest(unittest.TestCase):
         self.assertIn("--host-lo-to-ns-lo", cmd)
 
 
-class PairingHelperTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.password = "a" * 64
-        self.requests: list[tuple[str, str, str | None]] = []
-        self.info_batches: list[dict[str, object]] = []
-        self.pair_response: dict[str, object] = {
-            "code": "Pair_Code-1",
-            "expires_in": 300,
-        }
-        self.pair_status = 200
-        case = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: object) -> None:
-                return
-
-            def _authorized(self) -> bool:
-                expected = "Basic " + base64.b64encode(
-                    f"opencode:{case.password}".encode("utf-8")
-                ).decode("ascii")
-                return self.headers.get("Authorization") == expected
-
-            def _send(self, status: int, payload: dict[str, object]) -> None:
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_GET(self) -> None:
-                case.requests.append(
-                    ("GET", self.path, self.headers.get("Authorization"))
-                )
-                if not self._authorized():
-                    self._send(401, {"error": "unauthorized"})
-                    return
-                if self.path != "/api/info":
-                    self._send(404, {"error": "not found"})
-                    return
-                if case.info_batches:
-                    info = case.info_batches.pop(0)
-                else:
-                    info = {"urls": ["http://127.0.0.1:42000"]}
-                self._send(200, info)
-
-            def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length") or "0")
-                if length:
-                    self.rfile.read(length)
-                case.requests.append(
-                    ("POST", self.path, self.headers.get("Authorization"))
-                )
-                if not self._authorized():
-                    self._send(401, {"error": "unauthorized"})
-                    return
-                if self.path != "/api/pair":
-                    self._send(404, {"error": "not found"})
-                    return
-                self._send(case.pair_status, case.pair_response)
-
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(
-            target=self.server.serve_forever, daemon=True
-        )
-        self.thread.start()
-
-        def cleanup() -> None:
-            self.server.shutdown()
-            self.server.server_close()
-            self.thread.join(timeout=2)
-
-        self.addCleanup(cleanup)
-
-    def start_helper(self, **kwargs: object) -> tuple[sandbox.PairingHelper, io.StringIO]:
-        state_path = self.root / "pair" / "key.json"
-        stderr = io.StringIO()
-        helper = sandbox.PairingHelper(
-            "127.0.0.1",
-            self.port,
-            self.password,
-            state_path,
-            **kwargs,
-        )
-        return helper, stderr
-
-    def test_lan_writes_state_prints_links_and_authenticates(self) -> None:
-        helper, stderr = self.start_helper(
-            mode="lan",
-            lan_urls=["http://192.168.1.10:42221", "http://10.0.0.5:42221"],
-        )
-        with redirect_stderr(stderr):
-            helper.start()
-            self.assertTrue(helper.wait(5), "pairing helper did not finish")
-            helper.stop()
-        state_path = self.root / "pair" / "key.json"
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-        self.assertEqual(state["mode"], "lan")
-        self.assertEqual(
-            state["links"],
-            [
-                "http://192.168.1.10:42221/auth/connect/Pair_Code-1",
-                "http://10.0.0.5:42221/auth/connect/Pair_Code-1",
-            ],
-        )
-        self.assertEqual(state["expires_at"] - state["created_at"], 300)
-        self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(state_path.parent.stat().st_mode & 0o777, 0o700)
-        qr_path = state_path.with_name("key-qr.txt")
-        qr_text = qr_path.read_text(encoding="utf-8")
-        self.assertEqual(qr_path.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(
-            qr_text,
-            sandbox.render_qr_text(
-                sandbox.build_pairing_qr_payload(
-                    "Pair_Code-1",
-                    [
-                        "http://192.168.1.10:42221",
-                        "http://10.0.0.5:42221",
-                    ],
-                )
-            ),
-        )
-        self.assertIn("█", qr_text)
-        self.assertTrue(qr_text.endswith("\n"))
-        output = stderr.getvalue()
-        self.assertIn(
-            "Pairing link: http://192.168.1.10:42221/auth/connect/Pair_Code-1",
-            output,
-        )
-        self.assertIn(
-            "Pairing link: http://10.0.0.5:42221/auth/connect/Pair_Code-1",
-            output,
-        )
-        self.assertNotIn(self.password, output)
-        self.assertNotIn(self.password, state_path.read_text(encoding="utf-8"))
-        self.assertEqual(
-            [(method, path) for method, path, _ in self.requests],
-            [("GET", "/api/info"), ("POST", "/api/pair")],
-        )
-        expected_auth = "Basic " + base64.b64encode(
-            f"opencode:{self.password}".encode("utf-8")
-        ).decode("ascii")
-        for _method, _path, auth in self.requests:
-            self.assertEqual(auth, expected_auth)
-
-    def test_remote_waits_for_a_public_url(self) -> None:
-        self.info_batches = [
-            {"urls": ["http://127.0.0.1:42000", "http://localhost:42000"]},
-            {"urls": []},
-            {"urls": ["https://route1.tunnel.example/"]},
-        ]
-        helper, stderr = self.start_helper(mode="remote")
-        with redirect_stderr(stderr):
-            helper.start()
-            self.assertTrue(helper.wait(5), "pairing helper did not finish")
-            helper.stop()
-        get_requests = [
-            request for request in self.requests if request[0] == "GET"
-        ]
-        self.assertGreaterEqual(len(get_requests), 3)
-        self.assertEqual(
-            [request[0] for request in self.requests[-2:]],
-            ["GET", "POST"],
-        )
-        state = json.loads(
-            (self.root / "pair" / "key.json").read_text(encoding="utf-8")
-        )
-        self.assertEqual(state["mode"], "remote")
-        self.assertEqual(
-            state["links"],
-            ["https://route1.tunnel.example/auth/connect/Pair_Code-1"],
-        )
-        qr_text = (self.root / "pair" / "key-qr.txt").read_text(
-            encoding="utf-8"
-        )
-        self.assertEqual(
-            qr_text,
-            sandbox.render_qr_text(
-                sandbox.build_pairing_qr_payload(
-                    "Pair_Code-1", ["https://route1.tunnel.example"]
-                )
-            ),
-        )
-        self.assertIn(
-            "Pairing link: https://route1.tunnel.example/auth/connect/Pair_Code-1",
-            stderr.getvalue(),
-        )
-
-    def test_stop_before_ready_leaves_no_state(self) -> None:
-        helper, stderr = self.start_helper(
-            mode="lan", lan_urls=["http://192.168.1.10:42221"]
-        )
-        self.pair_status = 503
-        with redirect_stderr(stderr):
-            helper.start()
-            time.sleep(0.1)
-            helper.stop()
-        self.assertFalse((self.root / "pair" / "key.json").exists())
-
-    def test_qr_encoder_renders_standard_matrix(self) -> None:
-        matrix = sandbox.qr_matrix("HELLO WORLD")
-        self.assertEqual(len(matrix), 21)
-        bits = "".join(
-            "1" if cell else "0" for row in matrix for cell in row
-        )
-        self.assertEqual(
-            hashlib.sha256(bits.encode("ascii")).hexdigest(),
-            "f516d851861750f4deffb7514598d7058ab57a40b130409930189536174c89aa",
-        )
-        rendered = sandbox.render_qr_text("HELLO WORLD")
-        lines = rendered.splitlines()
-        self.assertEqual(len(lines), 15)
-        self.assertEqual(len(lines[0]), 29)
-        self.assertTrue(lines[0].strip() == "")
-        self.assertEqual(
-            sandbox.build_pairing_qr_payload(
-                "abc", ["http://192.168.1.2:42221"]
-            ),
-            '{"code":"abc","urls":["http://192.168.1.2:42221"]}',
-        )
-
-    def test_public_url_helpers(self) -> None:
-        self.assertEqual(
-            sandbox.public_server_urls(
-                {
-                    "urls": [
-                        "http://127.0.0.1:42000",
-                        "http://localhost:42000",
-                        "http://[::1]:42000",
-                        "https://user:pass@example.com",
-                        "ftp://example.com",
-                        "not a url",
-                        "https://route.example.com/",
-                        "https://route.example.com",
-                    ]
-                }
-            ),
-            ["https://route.example.com"],
-        )
-        self.assertEqual(
-            sandbox.build_pairing_links(
-                ["http://192.168.1.10:42221/", "http://x:1"],
-                "abc",
-            ),
-            [
-                "http://192.168.1.10:42221/auth/connect/abc",
-                "http://x:1/auth/connect/abc",
-            ],
-        )
-
-
 class LanRelayTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -4729,7 +4603,7 @@ class PersistentRunTest(unittest.TestCase):
         self.assertFalse((self.project / "opencode-sandbox.yaml").exists())
 
     def test_password_and_port_persist(self) -> None:
-        env = {"OPENCODE_SANDBOX_PROJECT_KEY": "persist", "OPENCODE_SANDBOX_PAIRING_REMOTE": "1"}
+        env = {"OPENCODE_SANDBOX_PROJECT_KEY": "persist", "OPENCODE_SANDBOX_PAIRING_MODE": "remote"}
         first = self.run_script(env)
         self.assertEqual(first.returncode, 0, first.stderr)
         data1 = self.read_service()
@@ -4765,7 +4639,7 @@ class PersistentRunTest(unittest.TestCase):
         )
         env = {
             "OPENCODE_SANDBOX_PROJECT_KEY": "route",
-            "OPENCODE_SANDBOX_PAIRING_REMOTE": "1",
+            "OPENCODE_SANDBOX_PAIRING_MODE": "remote",
         }
         result = self.run_script(env)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -4797,7 +4671,7 @@ class PersistentRunTest(unittest.TestCase):
             },
         )
         result = self.run_script(
-            {"OPENCODE_SANDBOX_PROJECT_KEY": "legacy", "OPENCODE_SANDBOX_PAIRING_REMOTE": "1"}
+            {"OPENCODE_SANDBOX_PROJECT_KEY": "legacy", "OPENCODE_SANDBOX_PAIRING_MODE": "remote"}
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("replacing legacy remote route", result.stderr)
@@ -4806,7 +4680,7 @@ class PersistentRunTest(unittest.TestCase):
         self.assertEqual(self.identity_state("legacy")["remote"], {"route": route})
 
     def test_identity_reset_rotates_password(self) -> None:
-        env = {"OPENCODE_SANDBOX_PROJECT_KEY": "resetkey", "OPENCODE_SANDBOX_PAIRING_REMOTE": "1"}
+        env = {"OPENCODE_SANDBOX_PROJECT_KEY": "resetkey", "OPENCODE_SANDBOX_PAIRING_MODE": "remote"}
         self.assertEqual(self.run_script(env).returncode, 0)
         first = self.read_service()
         reset = dict(env, OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET="1")
@@ -4826,7 +4700,7 @@ class PersistentRunTest(unittest.TestCase):
             result = self.run_script(
                 {
                     "OPENCODE_SANDBOX_PROJECT_KEY": "locked",
-                    "OPENCODE_SANDBOX_PAIRING_REMOTE": "1",
+                    "OPENCODE_SANDBOX_PAIRING_MODE": "remote",
                 }
             )
         finally:
@@ -4844,7 +4718,7 @@ class PersistentRunTest(unittest.TestCase):
                 {
                     "OPENCODE_SANDBOX_PROJECT_KEY": "other-project",
                     "OPENCODE_SANDBOX_PROJECT_IDENTITY": "shared",
-                    "OPENCODE_SANDBOX_PAIRING_REMOTE": "1",
+                    "OPENCODE_SANDBOX_PAIRING_MODE": "remote",
                 }
             )
         finally:
@@ -4863,7 +4737,7 @@ class PersistentRunTest(unittest.TestCase):
             "network:\n  port: 43001\n", encoding="utf-8"
         )
         result = self.run_script(
-            {"OPENCODE_SANDBOX_PROJECT_KEY": "anything", "OPENCODE_SANDBOX_PAIRING_REMOTE": "1"}
+            {"OPENCODE_SANDBOX_PROJECT_KEY": "anything", "OPENCODE_SANDBOX_PAIRING_MODE": "remote"}
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ignoring port", result.stderr)
@@ -4875,7 +4749,7 @@ class PersistentRunTest(unittest.TestCase):
         result = self.run_script(
             {
                 "OPENCODE_SANDBOX_PROJECT_KEY": "explicit",
-                "OPENCODE_SANDBOX_PAIRING_REMOTE": "1",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "remote",
                 "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
             }
         )
@@ -4885,7 +4759,7 @@ class PersistentRunTest(unittest.TestCase):
 
     def test_remote_run_without_tunnel_identity_warns(self) -> None:
         result = self.run_script(
-            {"OPENCODE_SANDBOX_PROJECT_KEY": "notunnel", "OPENCODE_SANDBOX_PAIRING_REMOTE": "1"}
+            {"OPENCODE_SANDBOX_PROJECT_KEY": "notunnel", "OPENCODE_SANDBOX_PAIRING_MODE": "remote"}
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("left no OpenTunnel identity", result.stderr)
@@ -4893,7 +4767,7 @@ class PersistentRunTest(unittest.TestCase):
     def test_host_busy_port_repicks_without_rewriting_yaml(self) -> None:
         env = {
             "OPENCODE_SANDBOX_PROJECT_KEY": "busy",
-            "OPENCODE_SANDBOX_PAIRING_REMOTE": "1",
+            "OPENCODE_SANDBOX_PAIRING_MODE": "remote",
             "OPENCODE_SANDBOX_NETWORK_MODE": "host",
         }
         self.assertEqual(self.run_script(env).returncode, 0)
@@ -4919,7 +4793,7 @@ class PersistentRunTest(unittest.TestCase):
         result = self.run_script(
             {
                 "OPENCODE_SANDBOX_PROJECT_KEY": "nonpersist",
-                "OPENCODE_SANDBOX_PAIRING_REMOTE": "1",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "remote",
                 "OPENCODE_SANDBOX_PROJECT_IDENTITY": "off",
             }
         )
@@ -4936,7 +4810,7 @@ class PersistentRunTest(unittest.TestCase):
         config.write_text("network:\n  tunnel_idle: 600\n", encoding="utf-8")
         config.chmod(0o444)
         result = self.run_script(
-            {"OPENCODE_SANDBOX_PROJECT_KEY": "readonly", "OPENCODE_SANDBOX_PAIRING_REMOTE": "1"}
+            {"OPENCODE_SANDBOX_PROJECT_KEY": "readonly", "OPENCODE_SANDBOX_PAIRING_MODE": "remote"}
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("cannot record the persistent port", result.stderr)

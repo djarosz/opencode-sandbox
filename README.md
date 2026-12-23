@@ -11,7 +11,7 @@ Run the [opencode](https://opencode.ai) CLI inside a [bubblewrap](https://github
 - **Single file, no packaging.** The `opencode-sandbox` script *is* the product — stdlib-only Python 3, no installer, no build step.
 - **Network isolation in three modes.** `proxy` (allowlisted `CONNECT` proxy, default), `offline` (loopback only), or `host` (legacy, shared network).
 - **Host allowlist.** Exact hosts and `*.domain` wildcards, enforced by a host-side asyncio proxy. Even allowlisted names are refused if they resolve to private/reserved ranges.
-- **Persistent remote/LAN endpoints.** Optionally keep the sandbox password, OpenTunnel identity/route and LAN address across runs (`project.identity: project|shared`), so paired clients reconnect. Remote pairing and LAN access are opt-in and mutually exclusive; a plain run still has no inbound listener.
+- **Persistent remote/LAN endpoints.** Optionally keep the sandbox password, OpenTunnel identity/route and LAN address across runs (`project.identity: project|shared`) with `pairing.mode: remote|lan`, so paired clients reconnect. Pairing modes are opt-in and mutually exclusive; a plain run (`pairing.mode: off`) still has no inbound listener.
 - **Transport backends.** `pasta` (splice-only, egress limited to the proxy) by default; `slirp4netns` as an opt-in fallback with an automatic nftables egress lock when `nft`/`nsenter` are present.
 - **Defense in depth.** A hand-built seccomp BPF filter passed to `bwrap --seccomp` (toggle with `OPENCODE_SANDBOX_RUNTIME_SECCOMP=0`).
 - **Tidy isolation.** Read-only `~/.config/opencode`, cleared environment, `O_NOFOLLOW` + `0600`/`0700` files, PID-suffixed per-run state so concurrent launches don't clash, and stale-artifact sweeping for SIGKILL debris.
@@ -25,10 +25,9 @@ flowchart TB
         Config["env vars + YAML config<br/>(user, project)"]
         subgraph Services["Host-side services"]
             Proxy["SandboxProxy<br/>HTTPS CONNECT allowlist<br/>127.0.0.1:proxy_port"]
-            Pair["PairingHelper (opt-in)<br/>one-time link + QR"]
             LAN["LanRelay (opt-in)<br/>LAN IP:port"]
         end
-        State["~/.local/state/opencode-sandbox/<br/>password, identity, pair links (0600)"]
+        State["~/.local/state/opencode-sandbox/<br/>password, identity (0600)"]
         Bwrap["bubblewrap (bwrap)<br/>namespaces, mounts, seccomp"]
     end
 
@@ -43,7 +42,6 @@ flowchart TB
     Launcher --> Bwrap
     Bwrap --> Opencode
     Launcher --> Proxy
-    Launcher -.-> Pair
     Launcher -.-> LAN
     Launcher -.-> State
     Opencode -->|"loopback only"| Helper
@@ -51,7 +49,6 @@ flowchart TB
     Proxy --> Internet
     Helper -.->|"slirp4netns only:<br/>NAT, weaker"| Internet
     LAN -.->|"HTTP + Basic auth"| Opencode
-    Pair -.->|"loopback /api/pair"| Opencode
 ```
 
 <details>
@@ -76,12 +73,11 @@ flowchart TB
  |           v                                    |
  |   Internet (exact / *.domain allowlist)        |
  |                                                |
- |  PairingHelper --loopback /api/pair--> sandbox |
  |  LanRelay --------HTTP + Basic auth--> sandbox |
  |  ~/.local/state/opencode-sandbox/ (0600)       |
  +------------------------------------------------+
 
-  opt-in only: pairing.remote / pairing.lan; "slirp4netns" backend can also
+  opt-in only: pairing.mode remote/lan; "slirp4netns" backend can also
   NAT directly to the internet unless the nftables egress filter is installed.
 ```
 
@@ -90,22 +86,22 @@ flowchart TB
 Key points:
 
 - **Host side:** the launcher reads env vars and YAML config, starts the
-  `SandboxProxy` (and optional pairing/LAN services), generates a per-run
-  `service.json` with a sandbox-only password, and builds the `bwrap` argv.
+  `SandboxProxy` (and optional LAN relay), generates a per-run `service.json`
+  with a sandbox-only password, and builds the `bwrap` argv.
 - **Sandbox side:** `bwrap` drops all capabilities, clears the environment,
   binds only the needed paths (project and data writable; `~/.config/opencode`
   read-only by default), and applies the seccomp BPF filter.
 - **Network:** `proxy` mode unshares the network namespace and starts `pasta`
   (or opt-in `slirp4netns`) to expose only the host proxy port on loopback;
   `offline` unshares with no helper; `host` shares the host network.
-  Persistent identity and pairing state live outside the sandbox binds.
+  Persistent identity lives outside the sandbox binds.
 
 ## Requirements
 
 - Linux with `bubblewrap` (`bwrap`).
 - Python 3.10 or newer.
 - `opencode` on `PATH`.
-- **Network backends** (for `proxy` mode): `pasta` from the `passt` package (recommended, required by the `auto` default). Optionally `slirp4netns`; and `nft` + `nsenter` to lock egress when using it.
+- **Network backends** (for `proxy` mode): `pasta` from the `passt` package (default, required unless you opt into `slirp4netns`). Optionally `slirp4netns`; and `nft` + `nsenter` to lock egress when using it.
 
 ## Install
 
@@ -162,23 +158,17 @@ Expose the sandbox server through OpenTunnel (adds a writable copy of
 `~/.config/opencode` and the relay hosts to the allowlist):
 
 ```sh
-OPENCODE_SANDBOX_PAIRING_REMOTE=1 opencode-sandbox
-OPENCODE_SANDBOX_PAIRING_REMOTE=1 opencode-sandbox pair --remote
+OPENCODE_SANDBOX_PAIRING_MODE=remote opencode-sandbox
 ```
 
 > This exposes the sandbox's own server to the internet and lets the sandbox
-> modify a copy of your config tree. Off by default.
+> modify a copy of your config tree. Off by default (`pairing.mode: off`).
 
 When enabled, the launcher injects a stable remote route label into the
-sandbox `service.json`, so the server establishes the tunnel without a separate
-`pair` command. It prints one one-time pairing link when the tunnel URL is
-advertised and writes it to
-`~/.local/state/opencode-sandbox/pair/<project-key>.json`. A terminal-scannable
-QR code of opencode's pairing payload is written to
-`~/.local/state/opencode-sandbox/pair/<project-key>-qr.txt`. The sandbox server
-is also published on host loopback (password-protected) so the launcher can
-create those files; with `slirp4netns` or `offline` mode auto-pairing is
-unavailable.
+sandbox `service.json`, so the server establishes the tunnel on startup. No
+pairing link, code or QR file is created host-side: inside the sandboxed
+opencode TUI invoke `/terminal` and run `opencode pair --remote` (use
+`opencode pair --url <lan_url>` for LAN).
 
 By default (`project.identity: project`) the sandbox password, the OpenTunnel identity
 and the route label persist across runs, so a paired client reconnects without
@@ -187,31 +177,36 @@ re-pairing. A second concurrent run of the same project fails fast; use
 `OPENCODE_SANDBOX_PROJECT_IDENTITY=off` for a non-persistent session.
 `OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1` rotates the password and tunnel identity.
 
-Pairing links are single-use and expire (typically after five minutes). The
-pairing state file is mode `0600` and contains only the links and timestamps,
-never the password.
-
 ### LAN access
 
-Serve the sandbox server on the LAN through a host relay (mutually exclusive
-with remote pairing; requires `proxy` mode and the `pasta` backend):
+Serve the sandbox server on the LAN through a host relay (`pairing.mode: lan`;
+requires `proxy` mode and the `pasta` backend):
 
 ```sh
-OPENCODE_SANDBOX_PAIRING_LAN=auto opencode-sandbox run "..."
-OPENCODE_SANDBOX_PAIRING_LAN=192.168.1.10:42000 \
+OPENCODE_SANDBOX_PAIRING_MODE=lan \
+  OPENCODE_SANDBOX_PAIRING_LAN_ADDR=private \
+  opencode-sandbox run "..."
+
+OPENCODE_SANDBOX_PAIRING_MODE=lan \
+  OPENCODE_SANDBOX_PAIRING_LAN_ADDR=192.168.1.10 \
+  OPENCODE_SANDBOX_NETWORK_PORT=42000 \
   OPENCODE_SANDBOX_PAIRING_LAN_CORS="http://192.168.1.50:3000" \
   opencode-sandbox run "..."
 ```
 
-The launcher prints the stable `LAN: http://<ip>:<port>` URL. Once the sandbox
-server is ready it creates one one-time pairing link host-side
-(`http://<ip>:<port>/auth/connect/<code>`), prints it once on stderr, and
-writes it to `~/.local/state/opencode-sandbox/pair/<project-key>.json`, plus
-a terminal-scannable QR code to `pair/<project-key>-qr.txt`; no in-sandbox
-`opencode pair` invocation is needed. LAN traffic is plain HTTP
-protected only by the sandbox password (sniffable on the network); the relay
-only forwards to the sandbox port and does not widen egress. `pairing.lan: auto` is
-dynamic and never written back to YAML.
+`pairing.lan_addr` accepts an IPv4 literal, `private` (the discovered private
+IPv4 LAN address), or a DNS hostname resolved to an IPv4 address; the default
+is `127.0.0.1`. Resolution failure prints a `warning:` on stderr and exits
+non-zero before the proxy, relay and sandbox start; the resolved address must
+also pass a bindability probe. The port comes from
+`OPENCODE_SANDBOX_NETWORK_PORT` / `network.port` or is auto-claimed.
+
+The launcher prints the stable `LAN: http://<ip>:<port>` URL. Inside the
+sandboxed opencode TUI invoke `/terminal` and run
+`opencode pair --url http://<lan_addr>:<port>` to pair. LAN traffic is plain
+HTTP protected only by the sandbox password (sniffable on the network); the
+relay only forwards to the fixed sandbox port and does not widen egress.
+`pairing.lan_addr: private` is dynamic and never written back to YAML.
 
 ## Configuration
 
@@ -266,7 +261,7 @@ confidentiality boundary:
   the launcher's only write (the persistent port) happens host-side before the
   sandbox starts. A config an untrusted repository ships is still applied as-is:
   review it before running an untrusted project, since it can weaken network,
-  seccomp, env, remote-pair, identity or LAN isolation.
+  seccomp, env, pairing, identity or LAN isolation.
 - Persistent identities live in `~/.local/state/opencode-sandbox/identity/` and
   are never bound into the sandbox; only the OpenTunnel key/certificate
   directory is exposed there (writable). The sandbox password and route are
@@ -274,11 +269,12 @@ confidentiality boundary:
 - LAN access is plain HTTP with Basic auth: the password and session data are
   sniffable by anyone on the same network, and `0.0.0.0` exposes on every
   interface. The relay forwards only to the fixed sandbox port, so it does not
-  widen egress. Prefer `pairing.lan: auto` or an explicit LAN address.
-- Remote pairing publishes the sandbox server on host loopback (still behind
-  the sandbox password) so the launcher can request a pairing code. One-time
-  pairing links live in `~/.local/state/opencode-sandbox/pair/<key>.json` and
-  `pair/<key>-qr.txt` (`0600`, outside the sandbox binds) until they expire.
+  widen egress. Prefer `pairing.lan_addr: private` or an explicit LAN address.
+- Remote pairing (`pairing.mode: remote`) adds the OpenTunnel hosts to the
+  proxy allowlist, gives the sandbox a writable copy of the config directory,
+  and exposes the sandbox server to the internet through OpenTunnel. Pairing is
+  performed inside the sandbox via `/terminal` and `opencode pair --remote`; no
+  one-time pairing links, QR codes or pairing state files are created host-side.
 - The default `runtime.tty: isolated` starts the sandboxed command in its own terminal
   session (bwrap `--new-session`), so the kernel blocks `TIOCSTI` keystroke
   injection into your host terminal; the trade-off is that the TUI does not

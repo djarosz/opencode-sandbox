@@ -47,13 +47,12 @@ network:
   mode: proxy
 
   # Userspace network helper used in proxy mode.
-  #   Values:  auto | pasta | slirp4netns
-  #            auto         - require pasta, fail closed if missing
-  #            pasta        - splice-only, forwards only the proxy port
-  #            slirp4netns  - weaker, opt-in NAT fallback
-  #   Default: auto
+  #   Values:  pasta | slirp4netns
+  #            pasta        - splice-only, forwards only the proxy port (default)
+  #            slirp4netns  - weaker, explicit opt-in NAT fallback
+  #   Default: pasta
   #   Env:     OPENCODE_SANDBOX_NETWORK_BACKEND
-  backend: auto
+  backend: pasta
 
   # Proxy host allowlist. Setting this replaces the default list below (it
   # does not append to it). Wildcards (*.example.com) do not match the bare
@@ -98,25 +97,35 @@ network:
 # pairing - opt-in remote and LAN endpoints (mutually exclusive)
 # =============================================================================
 pairing:
-  # Enable OpenTunnel remote pairing and automatic one-time pairing links.
-  # Gives the sandbox a writable copy of the opencode config tree, adds the
-  # remote-pair relay hosts to the proxy allowlist, injects a stable remote
-  # route label, and prints/writes one pairing link host-side. This exposes
-  # the sandbox server to the internet.
-  #   Values:  true | false
-  #   Default: false
-  #   Env:     OPENCODE_SANDBOX_PAIRING_REMOTE (truthy: 1, true, yes, on)
-  remote: false
-
-  # LAN access through the host relay (mutually exclusive with remote).
-  # Requires network.mode: proxy and the pasta backend. Prints/writes one
-  # automatic pairing link host-side. `auto` binds the discovered private IPv4
-  # and is never written back to YAML. Plain HTTP; protected only by the
-  # sandbox password.
-  #   Values:  off | auto | auto:<port> | <ipv4>[:port] | 0.0.0.0[:port]
+  # Pairing exposure mode; modes are mutually exclusive.
+  #   Values:  off | remote | lan
+  #            off    - no identity store, lock, LAN relay or inbound listener
+  #            remote - expose the sandbox server through OpenTunnel: gives
+  #                     the sandbox a writable copy of the config tree, adds
+  #                     the OpenTunnel relay hosts to the proxy allowlist,
+  #                     injects a stable remote route label, and exposes the
+  #                     sandbox server to the internet. Pair inside the TUI
+  #                     via /terminal: `opencode pair --remote`.
+  #            lan    - serve the sandbox server on the LAN through a host
+  #                     relay; requires network.mode: proxy and the pasta
+  #                     backend. Plain HTTP; protected only by the sandbox
+  #                     password. Pair inside the TUI via /terminal:
+  #                     `opencode pair --url http://<lan_addr>:<port>`.
   #   Default: off
-  #   Env:     OPENCODE_SANDBOX_PAIRING_LAN
-  lan: off
+  #   Env:     OPENCODE_SANDBOX_PAIRING_MODE
+  mode: off
+
+  # LAN bind address for pairing.mode: lan.
+  #   Values:  <ipv4> | private | <hostname>
+  #            IPv4 literal  - used directly
+  #            private       - discovered private IPv4 LAN address (never
+  #                            written back to YAML)
+  #            hostname      - DNS-resolved to an IPv4 address
+  #   The resolved address must pass a bindability probe; resolution failure
+  #   prints a warning on stderr and exits non-zero before startup.
+  #   Default: 127.0.0.1 (loopback only; not reachable from LAN clients)
+  #   Env:     OPENCODE_SANDBOX_PAIRING_LAN_ADDR
+  lan_addr: 127.0.0.1
 
   # CORS origins allowed for browser clients on the LAN (the opencode service
   # config requires an array). No paths or credentials.
@@ -139,8 +148,8 @@ project:
   key: opencode-sandbox-key
 
   # Persistent identity scope for remote/LAN reconnection. A scope selector,
-  # not an enablement: it only matters when remote or lan is enabled. Values
-  # are case-sensitive and must be lowercase.
+  # not an enablement: it only matters when pairing.mode is remote or lan.
+  # Values are case-sensitive and must be lowercase.
   #   Values:  project | shared | off
   #            project - one identity per project sandbox key
   #            shared  - one identity for all projects, one active run at a
