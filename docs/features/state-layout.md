@@ -36,11 +36,11 @@ scope.
 │       │   ├── <lan_addr>_<YYYYMMDD>.crt
 │       │   └── <lan_addr>_<YYYYMMDD>.key
 │       └── proxy/                        (0700, launcher-side network logs)
-│           ├── proxy.log
-│           ├── lan.log
-│           ├── <pid>.pasta.pid
-│           ├── <pid>.pasta.log
-│           └── <pid>.slirp.log
+│           ├── sandbox-proxy.log
+│           ├── lan-relay.log
+│           ├── pasta.pid
+│           ├── pasta.log
+│           └── slirp.log
 └── shared/                               (0700, shared identity scope)
     ├── identity/                         (.lock, service.json, opentunnel/)
     └── tls/                              (generated TLS pair for shared scope)
@@ -56,14 +56,16 @@ Rules:
   generated TLS private key, which therefore needs no `--tmpfs` masking.
 - The identity lock lives inside the identity directory
   (`<instance>/identity/.lock`), so the lock scope equals the identity scope.
-- File names inside `<instance>/` are key-free: the directory already scopes
-  them per project. Network logs are `proxy/proxy.log`, `proxy/lan.log` and
-  PID-suffixed helper files (`proxy/<pid>.pasta.{pid,log}`,
-  `proxy/<pid>.slirp.log`); per-run state files keep their PID suffix
+- File names inside `<instance>/` are key-free and (except the per-run state
+  files) PID-free: the directory already scopes them per project. Network logs
+  are append-only and rotated by size at startup (`proxy/sandbox-proxy.log`,
+  `proxy/lan-relay.log`, `proxy/pasta.log`, `proxy/slirp.log`); `pasta.pid` is
+  overwritten every run (it is pasta's readiness signal, content-checked
+  against the spawned PID). Only per-run state files keep a PID suffix
   (`state/service-config-<pid>.json`, `state/config-<pid>`,
   `state/.net-sync-<pid>-<ns>`) so concurrent launches of one project do not
-  clash. Generated TLS file names encode the LAN address and UTC expiry date,
-  not the project key.
+  rewrite each other's port or config copy. Generated TLS file names encode
+  the LAN address and UTC expiry date, not the project key.
 - Files are created with no-follow/atomic semantics (`O_NOFOLLOW`, `0600`
   files, `0700` directories) consistent with the launcher's other private
   files.
@@ -116,8 +118,8 @@ path helpers.
   `proxy/` are absent for a default offline run.
 - Shared scope: `shared/identity/.lock` exists; `project/<key>/identity` is not
   created.
-- Proxy mode: proxy and LAN relay logs are `project/<key>/proxy/proxy.log` and
-  `project/<key>/proxy/lan.log`; no top-level `proxy/` is created.
+- Proxy mode: proxy and LAN relay logs are `project/<key>/proxy/sandbox-proxy.log`
+  and `project/<key>/proxy/lan-relay.log`; no top-level `proxy/` is created.
 - Reserved keys: `project` and `shared` are rejected as project keys.
 - Old layouts are untouched by new runs (flat `<key>/` and `projects/<key>/`
   markers survive a run with the same key).

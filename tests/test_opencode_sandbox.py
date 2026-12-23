@@ -334,6 +334,10 @@ class ModuleImportTest(unittest.TestCase):
         self.assertIn("models.dev", patterns)
         self.assertIn("*.opencode.ai", patterns)
         self.assertIn("mcp.exa.ai", patterns)
+        self.assertIn("opencode-notify-relay.anomalyco.workers.dev", patterns)
+        # The notify relay is allowlisted as an exact host; the workers.dev
+        # wildcard stays remote-pair-only.
+        self.assertNotIn("*.anomalyco.workers.dev", patterns)
 
 
 class MatchesHostTest(unittest.TestCase):
@@ -1317,12 +1321,12 @@ class SelectNetBackendTest(unittest.TestCase):
 class NetHelperCommandTest(unittest.TestCase):
     def test_pasta_command_forwards_only_the_proxy_port(self) -> None:
         cmd = sandbox.build_pasta_command(
-            "/usr/bin/pasta", 4321, 4444, Path("/tmp/p.pid"), Path("/tmp/p.log")
+            "/usr/bin/pasta", 4321, 4444, Path("/tmp/p.pid")
         )
         self.assertIn("--splice-only", cmd)
         self.assertIn("4444:127.0.0.1/4444", cmd)
         self.assertEqual(cmd[cmd.index("--pid") + 1], "/tmp/p.pid")
-        self.assertEqual(cmd[cmd.index("--log-file") + 1], "/tmp/p.log")
+        self.assertNotIn("--log-file", cmd)
         self.assertEqual(cmd[-1], "4321")
 
     def test_slirp_command_configures_and_reports_readiness(self) -> None:
@@ -1801,12 +1805,19 @@ class WaitPastaReadyTest(unittest.TestCase):
     @staticmethod
     def fake(poll: int | None) -> mock.Mock:
         proc = mock.Mock()
+        proc.pid = 1234
         proc.poll.return_value = poll
         return proc
 
-    def test_true_once_pidfile_is_written(self) -> None:
+    def test_true_once_pidfile_contains_the_spawned_pid(self) -> None:
         self.pidfile.write_text("1234\n", encoding="utf-8")
         self.assertTrue(sandbox.wait_pasta_ready(self.fake(None), self.pidfile, 1.0))
+
+    def test_foreign_pid_in_pidfile_is_not_ready(self) -> None:
+        # A concurrent run's pasta overwriting the shared pidfile must not be
+        # mistaken for our pasta being ready.
+        self.pidfile.write_text("9999\n", encoding="utf-8")
+        self.assertFalse(sandbox.wait_pasta_ready(self.fake(None), self.pidfile, 0.1))
 
     def test_false_when_helper_exits(self) -> None:
         self.assertFalse(sandbox.wait_pasta_ready(self.fake(1), self.pidfile, 1.0))
@@ -1817,6 +1828,23 @@ class WaitPastaReadyTest(unittest.TestCase):
     def test_empty_pidfile_is_not_ready(self) -> None:
         self.pidfile.write_text("", encoding="utf-8")
         self.assertFalse(sandbox.wait_pasta_ready(self.fake(None), self.pidfile, 0.1))
+
+
+class PastaStartTest(unittest.TestCase):
+    def test_log_is_appended_across_runs(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        log = root / "pasta.log"
+        stub = root / "pasta-stub.sh"
+        stub.write_text("#!/bin/sh\necho started >&2\n", encoding="utf-8")
+        stub.chmod(0o755)
+        for _ in range(2):
+            proc = sandbox._start_pasta(str(stub), 4321, 4444, root / "pasta.pid", log)
+            proc.wait(timeout=5)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines, ["started", "started"])
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
 
 # Stub helpers for the slirp4netns readiness handshake: it writes "1" to the
@@ -3952,8 +3980,8 @@ class LanRunWiringTest(unittest.TestCase):
         proxy_dir = (
             self.home / ".local/state/opencode-sandbox/project/lan-logs/proxy"
         )
-        self.assertTrue((proxy_dir / "proxy.log").is_file())
-        self.assertTrue((proxy_dir / "lan.log").is_file())
+        self.assertTrue((proxy_dir / "sandbox-proxy.log").is_file())
+        self.assertTrue((proxy_dir / "lan-relay.log").is_file())
         self.assertFalse(
             (self.home / ".local/state/opencode-sandbox/proxy").exists()
         )
@@ -5373,7 +5401,7 @@ class PersistentServiceConfigTest(unittest.TestCase):
 class PastaLanArgsTest(unittest.TestCase):
     def test_no_lan_keeps_publish_disabled(self) -> None:
         cmd = sandbox.build_pasta_command(
-            "/usr/bin/pasta", 4321, 4444, Path("/tmp/p.pid"), Path("/tmp/p.log")
+            "/usr/bin/pasta", 4321, 4444, Path("/tmp/p.pid")
         )
         self.assertIn("--splice-only", cmd)
         self.assertEqual(cmd[cmd.index("-t") + 1], "none")
@@ -5385,7 +5413,6 @@ class PastaLanArgsTest(unittest.TestCase):
             4321,
             4444,
             Path("/tmp/p.pid"),
-            Path("/tmp/p.log"),
             publish_port=5555,
             publish_target_port=42000,
         )

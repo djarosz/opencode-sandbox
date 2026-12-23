@@ -45,7 +45,8 @@ Environment variables:
       Space- or comma-separated host allowlist for the proxy in proxy mode.
       Supports exact hosts and wildcard subdomains ("*.example.com").
       Default: DEFAULT_ALLOW_HOSTS (OpenRouter, models.dev, Ollama Cloud,
-      OpenCode models, and OpenCode web search providers).
+      OpenCode models, OpenCode web search providers, and the OpenCode
+      notification relay).
   OPENCODE_SANDBOX_PAIRING_MODE
       Pairing exposure mode: off (default), remote or lan.
         off    - no identity store, no identity lock, no LAN relay and no
@@ -287,7 +288,10 @@ DEFAULT_ALLOW_HOSTS = (
     "opencode.ai *.opencode.ai "
     # OpenCode web search providers (https://opencode.ai/docs/websearch/)
     "mcp.exa.ai mcp.firecrawl.dev search.parallel.ai "
-    "api.perplexity.ai api.tavily.com agent.tinyfish.ai api.anthropic.com"
+    "api.perplexity.ai api.tavily.com agent.tinyfish.ai api.anthropic.com "
+    # OpenCode notification relay (notify feature; same vendor infra as the
+    # OpenTunnel relay hosts, which stay remote-pair-only)
+    "opencode-notify-relay.anomalyco.workers.dev"
 )
 PROXY_PORT = 443
 
@@ -3405,7 +3409,6 @@ def build_pasta_command(
     child_pid: int,
     local_port: int,
     pidfile: Path,
-    log_path: Path,
     publish_port: int | None = None,
     publish_target_port: int | None = None,
 ) -> list[str]:
@@ -3415,6 +3418,8 @@ def build_pasta_command(
     (with ``--host-lo-to-ns-lo``) publishes the sandbox server on the host
     loopback. Under ``--splice-only`` the publish target must stay loopback:
     the LAN relay forwards from the host LAN address to ``publish_port``.
+    Logs go to stderr and are captured by ``_start_pasta`` (append, no-follow)
+    instead of pasta's ``--log-file`` (which would truncate and follow links).
     """
     args = [
         pasta_bin,
@@ -3446,8 +3451,6 @@ def build_pasta_command(
         "--no-map-gw",
         "--pid",
         str(pidfile),
-        "--log-file",
-        str(log_path),
         str(child_pid),
     ]
     return args
@@ -3481,14 +3484,18 @@ def build_slirp_command(
 def wait_pasta_ready(
     proc: subprocess.Popen[bytes], pidfile: Path, timeout: float = NET_READY_TIMEOUT
 ) -> bool:
-    """True once pasta has written its pidfile (or False on exit/timeout)."""
+    """True once pasta has written its own pid to the pidfile (False on exit/timeout).
+
+    The pidfile content is compared against the spawned process, so a pidfile
+    rewritten by a concurrent run is never mistaken for our pasta being ready.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             return False
         try:
             with open(pidfile, "r", encoding="utf-8", errors="replace") as handle:
-                if handle.read(64).strip():
+                if handle.read(64).strip() == str(proc.pid):
                     return True
         except OSError:
             pass
@@ -3516,8 +3523,10 @@ def run_bwrap_proxy(
     net_proc: subprocess.Popen[bytes] | None = None
     try:
         # Drop leftovers from a previous run before the sandbox can observe them;
-        # a stale handshake file would let opencode start without a network.
-        for stale in (net_pidfile, net_log, go_host):
+        # a stale handshake file would let opencode start without a network, and
+        # a stale pidfile could be mistaken for our pasta being ready. Logs are
+        # append-only and never removed here.
+        for stale in (net_pidfile, go_host):
             if stale is None:
                 continue
             try:
@@ -3615,16 +3624,26 @@ def _start_pasta(
         child_pid,
         local_port,
         pidfile,
-        log_path,
         publish_port=publish_port,
         publish_target_port=publish_target_port,
     )
-    return subprocess.Popen(  # nosec B603  # resolved pasta argv, no shell
-        pasta_cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        log_fd = os.open(
+            log_path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError as exc:
+        die(f"cannot open pasta log {log_path}: {exc}")
+    try:
+        return subprocess.Popen(  # nosec B603  # resolved pasta argv, no shell
+            pasta_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fd,
+            stderr=log_fd,
+        )
+    finally:
+        os.close(log_fd)
 
 
 def _start_slirp(
@@ -4381,9 +4400,8 @@ def main() -> int:
                 ensure_private_dir(proxy_dir)
             except OSError as exc:
                 die(f"cannot prepare proxy directory {proxy_dir}: {exc}")
-            proxy_log_path = proxy_dir / "proxy.log"
+            proxy_log_path = proxy_dir / "sandbox-proxy.log"
             rotate_proxy_log(proxy_log_path)
-            sweep_stale_files(proxy_dir, ("*.pasta.pid", "*.pasta.log", "*.slirp.log"))
 
             proxy = None
             for _ in range(8):
@@ -4408,7 +4426,7 @@ def main() -> int:
                     die("could not allocate a host-loopback publish port")
                 if lan_address is None:
                     die("internal error: LAN relay needs an address")
-                lan_log_path = proxy_dir / "lan.log"
+                lan_log_path = proxy_dir / "lan-relay.log"
                 rotate_proxy_log(lan_log_path)
                 lan_relay = LanRelay(
                     lan_address,
@@ -4485,10 +4503,11 @@ def main() -> int:
             go_host = sandbox_state_dir / go_name
             go_inside = STATE_DIR / go_name
             if net_backend == "slirp4netns":
-                net_log = proxy_dir / f"{os.getpid()}.slirp.log"
+                net_log = proxy_dir / "slirp.log"
             else:
-                net_pidfile = proxy_dir / f"{os.getpid()}.pasta.pid"
-                net_log = proxy_dir / f"{os.getpid()}.pasta.log"
+                net_pidfile = proxy_dir / "pasta.pid"
+                net_log = proxy_dir / "pasta.log"
+            rotate_proxy_log(net_log)
             command = [
                 "/bin/sh",
                 "-c",

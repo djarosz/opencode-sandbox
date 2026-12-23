@@ -23,7 +23,7 @@ No CI, Makefile, or packaging files. Keep it that way unless asked; keep `README
 
 ## Tests
 Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
-`README.md` → Testing. Baseline: 383 tests, 23 E2E skipped (24 when run as root), ~25s. Keep green.
+`README.md` → Testing. Baseline: 385 tests, 23 E2E skipped (24 when run as root), ~25s. Keep green.
 If a repo-local `.venv/` exists (see `README.md` → Testing), use it as the Python environment (`.venv/bin/python`, or activate it) instead of the system `python3`.
 
 ## Architecture map (by region, line refs drift; re-grep names)
@@ -39,7 +39,7 @@ If a repo-local `.venv/` exists (see `README.md` → Testing), use it as the Pyt
 - LAN TLS (only with `pairing.mode=lan`): `valid_tls_host`, `tls_dir_path` (`project/<key>/tls/` for project/off, `shared/tls/` for shared), `resolve_tls_path`, `lan_advertised_hosts`/`lan_tls_primary_host`/`lan_tls_san_hosts`, `require_openssl`, `select_or_generate_tls_pair` (EC P-384, CN/SAN, `-days 365`, UTC `YYYYMMDD` filenames, reuse/regenerate/remove matching pairs, atomic temp+rename), `build_tls_context`, `prepare_lan_tls`. The generated TLS dir is a sibling of the `state/` bind, so it never enters the sandbox (no tmpfs mask). `LanRelay` passes the SSL context to `asyncio.start_server` (loop debug mode + exception handler log TLS handshake failures without crashing).
 - State layout: one directory per sandbox instance under `SANDBOX_ROOT` — `project/<project.key>/{state,identity,tls,proxy}` and `shared/{identity,tls}` (`PROJECT_DIR_NAME`/`SHARED_DIR_NAME`, `*_SUBDIR` names; see `docs/features/state-layout.md`). Only `project/<key>/state` is bound to `STATE_DIR`. Reserved keys are exactly `project` and `shared`. Old layouts (`SANDBOX_ROOT/<key>`, `SANDBOX_ROOT/projects/<key>`, `SANDBOX_ROOT/identity/`, `SANDBOX_ROOT/{tls,proxy,pair}`) are ignored and left untouched; sweeps/binds operate under `project/<key>/state` and `project/<key>/proxy`.
 - Process/status helpers: `run_bwrap`, `wait_bwrap_supervised`, `read_status_line`, `terminate_process`, `log_tail`.
-- Cleanup: `sweep_stale_files`, `sweep_stale_dirs`, `rotate_proxy_log`, `pid_is_alive`, `trailing_pid`. Proxy-side file names are key-free (the directory already scopes them): `proxy/proxy.log`, `proxy/lan.log`, `proxy/<pid>.pasta.{pid,log}`, `proxy/<pid>.slirp.log`; per-run state files keep their PID suffix (`state/service-config-<pid>.json`, `state/config-<pid>`, `state/.net-sync-<pid>-<ns>`).
+- Cleanup: `sweep_stale_files`, `sweep_stale_dirs`, `rotate_proxy_log`, `pid_is_alive`, `trailing_pid`. Proxy-side file names are key- and PID-free (the directory already scopes them), append-only, and rotated by size at startup: `proxy/sandbox-proxy.log`, `proxy/lan-relay.log`, `proxy/pasta.log`, `proxy/slirp.log`; `proxy/pasta.pid` is overwritten per run (pasta readiness signal, content compared against the spawned PID). Per-run state files keep their PID suffix (`state/service-config-<pid>.json`, `state/config-<pid>`, `state/.net-sync-<pid>-<ns>`).
 - `main()` — assembles the bwrap argv (binds, clearenv, net args, seccomp, status fd), starts the proxy (and LAN relay), dispatches to `run_bwrap` (offline/host) or `run_bwrap_proxy` (proxy). Everything host-side lives in `finally`; the identity lock is released last.
 
 ## Conventions & gotchas

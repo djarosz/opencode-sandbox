@@ -65,6 +65,7 @@ network:
   #            mcp.exa.ai mcp.firecrawl.dev search.parallel.ai
   #            api.perplexity.ai api.tavily.com agent.tinyfish.ai
   #            api.anthropic.com
+  #            opencode-notify-relay.anomalyco.workers.dev
   #   Env:     OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS
   allow_hosts:
     - openrouter.ai
@@ -81,6 +82,7 @@ network:
     - api.tavily.com
     - agent.tinyfish.ai
     - api.anthropic.com
+    - opencode-notify-relay.anomalyco.workers.dev
 
   # In-sandbox opencode server port.
   #   Values:  integer 1-65535
