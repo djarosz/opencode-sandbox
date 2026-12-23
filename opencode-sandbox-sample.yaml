@@ -23,11 +23,13 @@
 #
 # Real OPENCODE_SANDBOX_* environment variables always override the value from
 # both files (including overriding it with an empty string). Settings are
-# grouped one level deep; each leaf maps to OPENCODE_SANDBOX_<GROUP>_<LEAF>
-# (for example network.mode -> OPENCODE_SANDBOX_NETWORK_MODE). Unknown
-# groups/keys, wrong types and malformed YAML are fatal. Parsed by a built-in
-# YAML-subset reader: comments, scalars, booleans, ints/floats, quoted strings,
-# block lists, one-line flow lists and one level of nested mapping only.
+# grouped by <group>.<leaf> (plus nested pairing.tls.<leaf>); each leaf maps to
+# OPENCODE_SANDBOX_<GROUP>_<LEAF> (for example network.mode ->
+# OPENCODE_SANDBOX_NETWORK_MODE, pairing.tls.mode ->
+# OPENCODE_SANDBOX_PAIRING_TLS_MODE). Unknown groups/keys, wrong types and
+# malformed YAML are fatal. Parsed by a built-in YAML-subset reader: comments,
+# scalars, booleans, ints/floats, quoted strings, block lists, one-line flow
+# lists and nested mappings up to pairing.tls only.
 #
 # Environment-only (no YAML key):
 #   OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1 removes the selected scope's
@@ -108,9 +110,11 @@ pairing:
   #                     via /terminal: `opencode pair --remote`.
   #            lan    - serve the sandbox server on the LAN through a host
   #                     relay; requires network.mode: proxy and the pasta
-  #                     backend. Plain HTTP; protected only by the sandbox
-  #                     password. Pair inside the TUI via /terminal:
-  #                     `opencode pair --url http://<lan_addr>:<port>`.
+  #                     backend. Plain HTTP unless pairing.tls is enabled;
+  #                     protected only by the sandbox password. Pair inside
+  #                     the TUI via /terminal:
+  #                     `opencode pair --url http://<lan_addr>:<port>` (or
+  #                     `https://...` with TLS).
   #   Default: off
   #   Env:     OPENCODE_SANDBOX_PAIRING_MODE
   mode: off
@@ -128,20 +132,57 @@ pairing:
   lan_addr: 127.0.0.1
 
   # CORS origins allowed for browser clients on the LAN (the opencode service
-  # config requires an array). No paths or credentials.
+  # config requires an array). No paths or credentials. Use https:// origins
+  # when pairing.tls is enabled.
   #   Values:  list of http(s) origins, or one space/comma-separated string
   #   Default: [] (none)
   #   Env:     OPENCODE_SANDBOX_PAIRING_LAN_CORS
   lan_cors: []
+
+  # TLS termination at the host-side LAN relay (pairing.mode: lan only).
+  # Certificate and key stay host-side and are never bound into the sandbox.
+  tls:
+    # TLS mode.
+    #   Values:  off | generate | on
+    #            off      - plain HTTP (default, unchanged behaviour)
+    #            generate - self-signed EC P-384 certificate in host state
+    #                       (requires openssl; key/cert never enter the
+    #                       sandbox)
+    #            on       - use the supplied cert and key PEM files
+    #   Default: off
+    #   Env:     OPENCODE_SANDBOX_PAIRING_TLS_MODE
+    mode: off
+
+    # Hostname/IP override for the advertised https:// URL and generated
+    # certificate CN/SAN. Optional except mode=generate with
+    # pairing.lan_addr=0.0.0.0, where it is mandatory.
+    #   Values:  IP literal or DNS hostname
+    #   Default: "" (use pairing.lan_addr / the resolved LAN IP)
+    #   Env:     OPENCODE_SANDBOX_PAIRING_TLS_HOST
+    host: ""
+
+    # Certificate or fullchain PEM (leaf followed by intermediates/CA) for
+    # mode=on. Relative paths resolve from the project directory; ~ expands.
+    # Ignored in mode=off/generate.
+    #   Values:  path to a readable PEM file
+    #   Default: ""
+    #   Env:     OPENCODE_SANDBOX_PAIRING_TLS_CERT
+    cert: ""
+
+    # Private key PEM for mode=on. Ignored in mode=off/generate.
+    #   Values:  path to a readable PEM file
+    #   Default: ""
+    #   Env:     OPENCODE_SANDBOX_PAIRING_TLS_KEY
+    key: ""
 
 # =============================================================================
 # project - per-project state key and persistent identity scope
 # =============================================================================
 project:
   # Per-project state directory key (single path component; no separators or
-  # "..").
+  # "..") under ~/.local/state/opencode-sandbox/projects/.
   #   Values:  string matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}; `identity`,
-  #            `proxy` and `pair` are reserved
+  #            `proxy`, `pair`, `projects` and `tls` are reserved
   #   Default: <basename>-<first 16 hex chars of sha256(project path)>, with
   #            the basename normalized to [A-Za-z0-9._-] and capped at 47 chars
   #   Env:     OPENCODE_SANDBOX_PROJECT_KEY

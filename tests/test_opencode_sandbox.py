@@ -24,6 +24,7 @@ success" once the fix lands).
 from __future__ import annotations
 
 import asyncio
+import datetime
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -33,6 +34,7 @@ import os
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -127,6 +129,190 @@ def deeply_nested_json() -> str:
     """Valid JSON that exceeds CPython's recursion limit (~600 KB)."""
     depth = 100_000
     return '{"a":' * depth + "1" + "}" * depth
+
+
+def openssl_path() -> str | None:
+    return shutil.which("openssl")
+
+
+def run_openssl(*args: str) -> subprocess.CompletedProcess[str]:
+    binary = openssl_path()
+    if binary is None:
+        raise unittest.SkipTest("openssl not installed")
+    return subprocess.run(
+        [binary, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+def make_openssl_cert(
+    directory: Path,
+    name: str = "server",
+    *,
+    cn: str = "127.0.0.1",
+    san: str = "IP:127.0.0.1",
+    days: int = 365,
+    curve: str = "secp384r1",
+) -> tuple[Path, Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    key = directory / f"{name}.key"
+    cert = directory / f"{name}.crt"
+    result = run_openssl(
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        f"ec_paramgen_curve:{curve}",
+        "-nodes",
+        "-keyout",
+        str(key),
+        "-out",
+        str(cert),
+        "-days",
+        str(days),
+        "-subj",
+        f"/CN={cn}",
+        "-addext",
+        f"subjectAltName={san}",
+    )
+    if result.returncode != 0:
+        raise AssertionError(result.stderr)
+    key.chmod(0o600)
+    cert.chmod(0o600)
+    return cert, key
+
+
+def make_cert_chain(directory: Path) -> tuple[Path, Path, Path]:
+    """Return (fullchain_pem, leaf_key, root_ca) for a 3-level chain."""
+    directory.mkdir(parents=True, exist_ok=True)
+    root_key = directory / "root.key"
+    root_cert = directory / "root.crt"
+    ext = directory / "ext.cnf"
+    inter_key = directory / "inter.key"
+    inter_csr = directory / "inter.csr"
+    inter_cert = directory / "inter.crt"
+    leaf_key = directory / "leaf.key"
+    leaf_csr = directory / "leaf.csr"
+    leaf_cert = directory / "leaf.crt"
+    fullchain = directory / "fullchain.pem"
+    ext.write_text(
+        "basicConstraints=critical,CA:TRUE\n"
+        "keyUsage=critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid:always\n",
+        encoding="utf-8",
+    )
+    commands = [
+        [
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:secp384r1",
+            "-nodes",
+            "-keyout",
+            str(root_key),
+            "-out",
+            str(root_cert),
+            "-days",
+            "10",
+            "-subj",
+            "/CN=Test Root CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        [
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:secp384r1",
+            "-nodes",
+            "-keyout",
+            str(inter_key),
+            "-out",
+            str(inter_csr),
+            "-subj",
+            "/CN=Test Intermediate CA",
+        ],
+        [
+            "x509",
+            "-req",
+            "-in",
+            str(inter_csr),
+            "-CA",
+            str(root_cert),
+            "-CAkey",
+            str(root_key),
+            "-CAcreateserial",
+            "-out",
+            str(inter_cert),
+            "-days",
+            "10",
+            "-extfile",
+            str(ext),
+        ],
+        [
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:secp384r1",
+            "-nodes",
+            "-keyout",
+            str(leaf_key),
+            "-out",
+            str(leaf_csr),
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+        [
+            "x509",
+            "-req",
+            "-in",
+            str(leaf_csr),
+            "-CA",
+            str(inter_cert),
+            "-CAkey",
+            str(inter_key),
+            "-CAcreateserial",
+            "-out",
+            str(leaf_cert),
+            "-days",
+            "10",
+            "-extfile",
+            str(ext),
+            "-extensions",
+            "v3_req",
+        ],
+    ]
+    # Leaf extensions: SAN + CA:FALSE (use a separate ext file for the leaf).
+    leaf_ext = directory / "leaf.cnf"
+    leaf_ext.write_text(
+        "[v3_req]\n"
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=digitalSignature\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid,issuer\n"
+        "subjectAltName=IP:127.0.0.1,DNS:localhost\n",
+        encoding="utf-8",
+    )
+    commands[4][commands[4].index(str(ext))] = str(leaf_ext)
+    for command in commands:
+        result = run_openssl(*command)
+        if result.returncode != 0:
+            raise AssertionError(result.stderr)
+    leaf_key.chmod(0o600)
+    fullchain.write_bytes(leaf_cert.read_bytes() + inter_cert.read_bytes())
+    return fullchain, leaf_key, root_cert
 
 
 class ModuleImportTest(unittest.TestCase):
@@ -1937,10 +2123,119 @@ class SandboxConfigTest(unittest.TestCase):
         self.assertEqual(values["network.backend"], "pasta")
         self.assertEqual(values["pairing.mode"], "off")
         self.assertEqual(values["pairing.lan_addr"], "127.0.0.1")
+        self.assertEqual(values["pairing.tls.mode"], "off")
+        self.assertEqual(values["pairing.tls.host"], "")
+        self.assertEqual(values["pairing.tls.cert"], "")
+        self.assertEqual(values["pairing.tls.key"], "")
         self.assertEqual(
             sandbox.split_patterns(values["network.allow_hosts"]),
             sandbox.split_patterns(sandbox.DEFAULT_ALLOW_HOSTS),
         )
+
+    def test_nested_tls_config_parses_and_flattens(self) -> None:
+        text = (
+            "pairing:\n"
+            "  mode: lan\n"
+            "  tls:\n"
+            "    mode: generate\n"
+            "    host: phone.example\n"
+            "    cert: certs/lan.crt\n"
+            "    key: certs/lan.key\n"
+            "  lan_addr: 192.168.1.50\n"
+        )
+        parsed = sandbox.parse_sandbox_yaml(text)
+        self.assertEqual(
+            parsed,
+            {
+                "pairing": {
+                    "mode": "lan",
+                    "tls": {
+                        "mode": "generate",
+                        "host": "phone.example",
+                        "cert": "certs/lan.crt",
+                        "key": "certs/lan.key",
+                    },
+                    "lan_addr": "192.168.1.50",
+                }
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "opencode-sandbox.yaml"
+            self.write_file(path, text)
+            self.assertEqual(
+                sandbox.read_sandbox_config_file(path),
+                {
+                    "pairing.mode": "lan",
+                    "pairing.lan_addr": "192.168.1.50",
+                    "pairing.tls.mode": "generate",
+                    "pairing.tls.host": "phone.example",
+                    "pairing.tls.cert": "certs/lan.crt",
+                    "pairing.tls.key": "certs/lan.key",
+                },
+            )
+
+    def test_tls_config_precedence_and_env_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            project = root / "project"
+            project.mkdir()
+            self.write_file(
+                home / ".config/opencode-sandbox/opencode-sandbox.yaml",
+                "pairing:\n"
+                "  tls:\n"
+                "    mode: on\n"
+                "    host: user.example\n"
+                "    cert: user.crt\n"
+                "    key: user.key\n",
+            )
+            self.write_file(
+                project / "opencode-sandbox.yaml",
+                "pairing:\n"
+                "  tls:\n"
+                "    host: project.example\n",
+            )
+            self.assertEqual(
+                sandbox.load_sandbox_config(project, home),
+                {
+                    "pairing.tls.mode": "on",
+                    "pairing.tls.host": "project.example",
+                    "pairing.tls.cert": "user.crt",
+                    "pairing.tls.key": "user.key",
+                },
+            )
+            with mock.patch.dict(
+                sandbox.os.environ,
+                {"OPENCODE_SANDBOX_PAIRING_TLS_MODE": "off"},
+                clear=True,
+            ):
+                sandbox.apply_sandbox_config(project, home)
+                self.assertEqual(
+                    sandbox.os.environ["OPENCODE_SANDBOX_PAIRING_TLS_MODE"], "off"
+                )
+                self.assertEqual(
+                    sandbox.os.environ["OPENCODE_SANDBOX_PAIRING_TLS_HOST"],
+                    "project.example",
+                )
+
+    def test_tls_config_invalid_values_are_fatal(self) -> None:
+        cases = {
+            "pairing:\n  tls:\n    mode: [1]\n": "invalid value for 'pairing.tls.mode'",
+            "pairing:\n  tls:\n    host: [x]\n": "invalid value for 'pairing.tls.host'",
+            "pairing:\n  tls:\n    bogus: x\n": "unknown config key 'pairing.tls.bogus'",
+            "pairing:\n  tls: off\n": "invalid config group 'pairing.tls'",
+            "pairing:\n  tls:\n    mode:\n      deeper: x\n": "invalid config file",
+        }
+        for text, needle in cases.items():
+            with self.subTest(text=text):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "opencode-sandbox.yaml"
+                    self.write_file(path, text)
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.read_sandbox_config_file(path)
+                    self.assertIn(needle, stderr.getvalue())
 
     def test_malformed_yaml_is_fatal(self) -> None:
         cases = {
@@ -3032,7 +3327,10 @@ class CliBehaviourTest(unittest.TestCase):
         self.assertFalse((self.root / "missing-target").exists())
 
     def test_stale_shared_service_config_is_removed(self) -> None:
-        state = self.home / ".local/state/opencode-sandbox/deadbeefdeadbeef"
+        state = (
+            self.home
+            / ".local/state/opencode-sandbox/projects/deadbeefdeadbeef"
+        )
         state.mkdir(parents=True)
         legacy = state / "service-config.json"
         legacy.write_text("{}", encoding="utf-8")
@@ -3047,7 +3345,10 @@ class CliBehaviourTest(unittest.TestCase):
         self.assertFalse(legacy.exists(), result.stderr)
 
     def test_stale_net_sync_file_is_removed(self) -> None:
-        state = self.home / ".local/state/opencode-sandbox/cafebabecafebabe"
+        state = (
+            self.home
+            / ".local/state/opencode-sandbox/projects/cafebabecafebabe"
+        )
         state.mkdir(parents=True)
         stale = state / ".net-sync-123-456"
         stale.write_text("go\n", encoding="utf-8")
@@ -3247,7 +3548,7 @@ class CliBehaviourTest(unittest.TestCase):
         self.assertFalse((self.home / ".local/escaped").exists())
 
     def test_key_cannot_collide_with_launcher_directories(self) -> None:
-        for key in ("identity", "proxy", "pair"):
+        for key in ("identity", "proxy", "pair", "projects", "tls"):
             with self.subTest(key=key):
                 result = self.run_script(
                     env={
@@ -3265,11 +3566,19 @@ class CliBehaviourTest(unittest.TestCase):
                 "OPENCODE_SANDBOX_PROJECT_KEY": "private-key",
             }
         )
-        state = self.home / ".local/state/opencode-sandbox/private-key"
+        state = (
+            self.home
+            / ".local/state/opencode-sandbox/projects/private-key"
+        )
         self.assertTrue(state.is_dir())
         self.assertEqual(state.stat().st_mode & 0o777, 0o700)
         self.assertEqual(
             (self.home / ".local/state/opencode-sandbox").stat().st_mode & 0o777, 0o700
+        )
+        self.assertEqual(
+            (self.home / ".local/state/opencode-sandbox/projects").stat().st_mode
+            & 0o777,
+            0o700,
         )
 
     def test_creates_expected_state_directories(self) -> None:
@@ -3291,12 +3600,15 @@ class CliBehaviourTest(unittest.TestCase):
             }
         )
         self.assertTrue(
-            (self.home / ".local/state/opencode-sandbox/my-project-key").is_dir()
+            (
+                self.home
+                / ".local/state/opencode-sandbox/projects/my-project-key"
+            ).is_dir()
         )
 
     def test_default_key_is_derived_from_project_path(self) -> None:
         self.run_script(env={"OPENCODE_SANDBOX_NETWORK_MODE": "offline"})
-        root = self.home / ".local/state/opencode-sandbox"
+        root = self.home / ".local/state/opencode-sandbox/projects"
         entries = [entry for entry in root.iterdir() if entry.is_dir()]
         self.assertEqual(len(entries), 1, entries)
         self.assertRegex(
@@ -3387,6 +3699,43 @@ class CliBehaviourTest(unittest.TestCase):
         self.assertIn("cannot prepare private directory", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertFalse((self.root / "argv.txt").exists())
+
+    def test_old_flat_project_state_dir_is_left_untouched(self) -> None:
+        old = self.home / ".local/state/opencode-sandbox/legacy-key"
+        old.mkdir(parents=True)
+        marker = old / "service-config.json"
+        marker.write_text("{}", encoding="utf-8")
+        result = self.run_offline_with_stub(
+            {"OPENCODE_SANDBOX_PROJECT_KEY": "legacy-key"}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(marker.exists())
+        self.assertTrue(
+            (
+                self.home
+                / ".local/state/opencode-sandbox/projects/legacy-key"
+            ).is_dir()
+        )
+
+    def test_tls_settings_ignored_outside_lan_mode(self) -> None:
+        result = self.run_offline_with_stub(
+            {
+                "OPENCODE_SANDBOX_PAIRING_TLS_MODE": "on",
+                "OPENCODE_SANDBOX_PAIRING_TLS_HOST": "not a host!",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_invalid_tls_mode_is_rejected(self) -> None:
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NETWORK_MODE": "offline",
+                "OPENCODE_SANDBOX_PAIRING_TLS_MODE": "bogus",
+            }
+        )
+        self.assert_dies(
+            result, "invalid OPENCODE_SANDBOX_PAIRING_TLS_MODE: 'bogus'"
+        )
 
     def test_lan_requires_proxy_mode(self) -> None:
         result = self.run_script(
@@ -3559,6 +3908,626 @@ class LanRunWiringTest(unittest.TestCase):
         self.assertEqual(config.read_text(encoding="utf-8"), text)
         data = json.loads(self.service_out.read_text(encoding="utf-8"))
         self.assertEqual(data["port"], port)
+
+    def run_lan(
+        self, extra_env: dict[str, str]
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            "HOME": str(self.home),
+            "PATH": str(self.bin),
+            "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
+            "OPENCODE_SANDBOX_NETWORK_BACKEND": "pasta",
+            "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
+            "OPENCODE_SANDBOX_PAIRING_LAN_ADDR": "127.0.0.1",
+            "BWRAP_ARGV_OUT": str(self.argv_file),
+            "SERVICE_OUT": str(self.service_out),
+        }
+        env.update(extra_env)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT)],
+            cwd=str(self.project),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_lan_tls_off_ignores_invalid_tls_params(self) -> None:
+        port = self.free_port()
+        result = self.run_lan(
+            {
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
+                "OPENCODE_SANDBOX_PAIRING_TLS_MODE": "off",
+                "OPENCODE_SANDBOX_PAIRING_TLS_HOST": "not a host!",
+                "OPENCODE_SANDBOX_PAIRING_TLS_CERT": "/missing/cert.pem",
+                "OPENCODE_SANDBOX_PAIRING_TLS_KEY": "/missing/key.pem",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"LAN: http://127.0.0.1:{port}", result.stderr)
+
+    def test_lan_tls_on_requires_cert_and_key_before_bwrap(self) -> None:
+        result = self.run_lan({"OPENCODE_SANDBOX_PAIRING_TLS_MODE": "on"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("pairing.tls.mode=on requires", result.stderr)
+        self.assertFalse(self.argv_file.exists())
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_lan_tls_on_reports_https_and_masks_tls_dir(self) -> None:
+        cert, key = make_openssl_cert(self.root / "certs")
+        port = self.free_port()
+        result = self.run_lan(
+            {
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
+                "OPENCODE_SANDBOX_PAIRING_TLS_MODE": "on",
+                "OPENCODE_SANDBOX_PAIRING_TLS_CERT": str(cert),
+                "OPENCODE_SANDBOX_PAIRING_TLS_KEY": str(key),
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"LAN: https://127.0.0.1:{port}", result.stderr)
+        args = self.argv_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--tmpfs", args)
+        self.assertIn(
+            str(self.home / ".local/state/opencode/tls"), args
+        )
+        self.assertNotIn(str(cert), args)
+        self.assertNotIn(str(key), args)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_lan_tls_generate_creates_host_only_pair(self) -> None:
+        os.symlink(openssl_path(), self.bin / "openssl")
+        port = self.free_port()
+        result = self.run_lan(
+            {
+                "OPENCODE_SANDBOX_PROJECT_KEY": "lan-tls-key",
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
+                "OPENCODE_SANDBOX_PAIRING_TLS_MODE": "generate",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"LAN: https://127.0.0.1:{port}", result.stderr)
+        tls_dir = (
+            self.home
+            / ".local/state/opencode-sandbox/projects/lan-tls-key/tls"
+        )
+        self.assertEqual(tls_dir.stat().st_mode & 0o777, 0o700)
+        certs = sorted(tls_dir.glob("127.0.0.1_*.crt"))
+        self.assertEqual(len(certs), 1, list(tls_dir.iterdir()))
+        key = certs[0].with_suffix(".key")
+        self.assertEqual(certs[0].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        args = self.argv_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--tmpfs", args)
+        self.assertIn(str(self.home / ".local/state/opencode/tls"), args)
+        self.assertNotIn(str(tls_dir), args)
+
+
+class LanTlsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.project = self.root / "project"
+        self.project.mkdir()
+
+    def prepare(self, **overrides: object) -> tuple[object, list[str], Path | None]:
+        kwargs: dict[str, object] = {
+            "mode": "off",
+            "lan_addr_raw": "127.0.0.1",
+            "bind_address": "127.0.0.1",
+            "tls_host_raw": "",
+            "cert_raw": "",
+            "key_raw": "",
+            "project_dir": self.project,
+            "identity_scope": "project",
+            "project_key": "key",
+        }
+        kwargs.update(overrides)
+        with mock.patch.object(sandbox, "SANDBOX_ROOT", self.root):
+            return sandbox.prepare_lan_tls(**kwargs)  # type: ignore[arg-type]
+
+    def test_selected_tls_mode(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(sandbox.selected_tls_mode(), "off")
+        for value in sandbox.TLS_MODES:
+            with self.subTest(value=value):
+                with mock.patch.dict(
+                    os.environ,
+                    {"OPENCODE_SANDBOX_PAIRING_TLS_MODE": value},
+                    clear=True,
+                ):
+                    self.assertEqual(sandbox.selected_tls_mode(), value)
+        with mock.patch.dict(
+            os.environ,
+            {"OPENCODE_SANDBOX_PAIRING_TLS_MODE": "bogus"},
+            clear=True,
+        ):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.selected_tls_mode()
+            self.assertIn(
+                "invalid OPENCODE_SANDBOX_PAIRING_TLS_MODE: 'bogus'",
+                stderr.getvalue(),
+            )
+
+    def test_tls_dir_paths(self) -> None:
+        with mock.patch.object(sandbox, "SANDBOX_ROOT", self.root):
+            self.assertEqual(
+                sandbox.tls_dir_path("project", "abc"),
+                self.root / "projects/abc/tls",
+            )
+            self.assertEqual(
+                sandbox.tls_dir_path("off", "abc"),
+                self.root / "projects/abc/tls",
+            )
+            self.assertEqual(
+                sandbox.tls_dir_path("shared", "abc"),
+                self.root / "tls",
+            )
+
+    def test_valid_tls_host(self) -> None:
+        for host in ("127.0.0.1", "192.168.1.5", "::1", "phone.example", "a.b"):
+            with self.subTest(host=host):
+                self.assertTrue(sandbox.valid_tls_host(host))
+        for host in ("", "not a host", "-bad.example", "http://x"):
+            with self.subTest(host=host):
+                self.assertFalse(sandbox.valid_tls_host(host))
+
+    def test_resolve_tls_path_expands_tilde_and_relative(self) -> None:
+        relative = sandbox.resolve_tls_path("certs/lan.crt", self.project)
+        self.assertEqual(relative, self.project / "certs/lan.crt")
+        home = self.root / "home"
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            expanded = sandbox.resolve_tls_path("~/lan.key", self.project)
+        self.assertEqual(expanded, home / "lan.key")
+
+    def test_advertised_hosts(self) -> None:
+        with mock.patch.object(
+            sandbox, "lan_pairing_addresses", return_value=["192.168.1.50"]
+        ):
+            self.assertEqual(
+                sandbox.lan_advertised_hosts("0.0.0.0", "0.0.0.0", False, ""),
+                ["192.168.1.50"],
+            )
+            self.assertEqual(
+                sandbox.lan_advertised_hosts(
+                    "0.0.0.0", "0.0.0.0", True, "phone.example"
+                ),
+                ["phone.example", "192.168.1.50"],
+            )
+            self.assertEqual(
+                sandbox.lan_advertised_hosts("0.0.0.0", "0.0.0.0", True, ""),
+                ["192.168.1.50"],
+            )
+        self.assertEqual(
+            sandbox.lan_advertised_hosts("192.168.1.50", "192.168.1.50", False, ""),
+            ["192.168.1.50"],
+        )
+        self.assertEqual(
+            sandbox.lan_advertised_hosts("phone.example", "192.168.1.30", True, ""),
+            ["phone.example"],
+        )
+        self.assertEqual(
+            sandbox.lan_advertised_hosts("private", "192.168.1.20", False, ""),
+            ["192.168.1.20"],
+        )
+        self.assertEqual(
+            sandbox.lan_advertised_hosts(
+                "192.168.1.50", "192.168.1.50", True, "phone.example"
+            ),
+            ["phone.example"],
+        )
+
+    def test_primary_and_sans(self) -> None:
+        self.assertEqual(
+            sandbox.lan_tls_primary_host("phone.example", "192.168.1.30", ""),
+            "phone.example",
+        )
+        self.assertEqual(
+            sandbox.lan_tls_primary_host("192.168.1.50", "192.168.1.50", ""),
+            "192.168.1.50",
+        )
+        self.assertEqual(
+            sandbox.lan_tls_primary_host("private", "192.168.1.20", ""),
+            "192.168.1.20",
+        )
+        self.assertEqual(
+            sandbox.lan_tls_primary_host("192.168.1.50", "192.168.1.50", "x.example"),
+            "x.example",
+        )
+        with mock.patch.object(
+            sandbox, "lan_pairing_addresses", return_value=["192.168.1.50", "10.0.0.5"]
+        ):
+            self.assertEqual(
+                sandbox.lan_tls_san_hosts("0.0.0.0", "0.0.0.0", "phone.example"),
+                ["phone.example", "192.168.1.50", "10.0.0.5"],
+            )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                sandbox.lan_tls_primary_host("0.0.0.0", "0.0.0.0", "")
+        self.assertIn("requires OPENCODE_SANDBOX_PAIRING_TLS_HOST", stderr.getvalue())
+
+    def test_print_lan_pairing_scheme(self) -> None:
+        for tls, scheme in ((False, "http"), (True, "https")):
+            with self.subTest(tls=tls):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    sandbox.print_lan_pairing(
+                        ["phone.example"], 42000, [], tls=tls
+                    )
+                self.assertIn(
+                    f"LAN: {scheme}://phone.example:42000", stderr.getvalue()
+                )
+                if tls:
+                    self.assertIn(
+                        "opencode pair --url https://phone.example:42000",
+                        stderr.getvalue(),
+                    )
+                else:
+                    self.assertNotIn("opencode pair --url", stderr.getvalue())
+
+    def test_mode_off_ignores_host_cert_and_key(self) -> None:
+        context, hosts, tls_dir = self.prepare(
+            mode="off",
+            lan_addr_raw="192.168.1.50",
+            bind_address="192.168.1.50",
+            tls_host_raw="not a host!",
+            cert_raw="/missing/cert.pem",
+            key_raw="~/missing/key.pem",
+        )
+        self.assertIsNone(context)
+        self.assertEqual(hosts, ["192.168.1.50"])
+        self.assertIsNone(tls_dir)
+
+    def test_mode_on_requires_cert_and_key(self) -> None:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                self.prepare(mode="on")
+        self.assertIn("pairing.tls.mode=on requires", stderr.getvalue())
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_mode_on_rejects_missing_or_mismatched_files(self) -> None:
+        cert, key = make_openssl_cert(self.root / "certs")
+        other_cert, _other_key = make_openssl_cert(
+            self.root / "other", name="other"
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                self.prepare(
+                    mode="on",
+                    cert_raw=str(self.root / "missing.crt"),
+                    key_raw=str(key),
+                )
+        self.assertIn("cannot load TLS certificate/key", stderr.getvalue())
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                self.prepare(
+                    mode="on", cert_raw=str(cert), key_raw=str(self.root / "missing.key")
+                )
+        self.assertIn("cannot load TLS certificate/key", stderr.getvalue())
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                self.prepare(
+                    mode="on", cert_raw=str(other_cert), key_raw=str(key)
+                )
+        self.assertIn("cannot load TLS certificate/key", stderr.getvalue())
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_mode_on_wildcard_without_host_advertises_ips(self) -> None:
+        cert, key = make_openssl_cert(self.root / "certs")
+        with mock.patch.object(
+            sandbox, "lan_pairing_addresses", return_value=["192.168.1.50"]
+        ):
+            context, hosts, tls_dir = self.prepare(
+                mode="on",
+                lan_addr_raw="0.0.0.0",
+                bind_address="0.0.0.0",
+                cert_raw=str(cert),
+                key_raw=str(key),
+            )
+        self.assertIsInstance(context, ssl.SSLContext)
+        self.assertEqual(hosts, ["192.168.1.50"])
+        self.assertIsNone(tls_dir)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_mode_on_loads_fullchain_and_resolves_paths(self) -> None:
+        fullchain, key, _root = make_cert_chain(self.root / "chain")
+        certs = self.project / "certs"
+        certs.mkdir()
+        (certs / "lan.pem").write_bytes(fullchain.read_bytes())
+        (certs / "lan.key").write_bytes(key.read_bytes())
+        context, hosts, tls_dir = self.prepare(
+            mode="on", cert_raw="certs/lan.pem", key_raw="certs/lan.key"
+        )
+        self.assertIsInstance(context, ssl.SSLContext)
+        self.assertEqual(hosts, ["127.0.0.1"])
+        self.assertIsNone(tls_dir)
+        home = self.root / "home"
+        home.mkdir()
+        (home / "lan.pem").write_bytes(fullchain.read_bytes())
+        (home / "lan.key").write_bytes(key.read_bytes())
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            context, _hosts, _tls_dir = self.prepare(
+                mode="on", cert_raw="~/lan.pem", key_raw="~/lan.key"
+            )
+        self.assertIsInstance(context, ssl.SSLContext)
+
+    def test_generate_missing_openssl_fails_closed(self) -> None:
+        with mock.patch.object(sandbox.shutil, "which", return_value=None):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    self.prepare(mode="generate")
+        self.assertIn("requires openssl on PATH", stderr.getvalue())
+
+    def test_generate_wildcard_requires_host(self) -> None:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                self.prepare(
+                    mode="generate",
+                    lan_addr_raw="0.0.0.0",
+                    bind_address="0.0.0.0",
+                )
+        self.assertIn("requires OPENCODE_SANDBOX_PAIRING_TLS_HOST", stderr.getvalue())
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_certificate_properties(self) -> None:
+        context, hosts, tls_dir = self.prepare(
+            mode="generate",
+            lan_addr_raw="192.168.1.50",
+            bind_address="192.168.1.50",
+            cert_raw="/ignored/cert.pem",
+            key_raw="/ignored/key.pem",
+        )
+        self.assertIsInstance(context, ssl.SSLContext)
+        self.assertEqual(hosts, ["192.168.1.50"])
+        assert tls_dir is not None
+        self.assertEqual(tls_dir, self.root / "projects/key/tls")
+        self.assertEqual(tls_dir.stat().st_mode & 0o777, 0o700)
+        certs = sorted(tls_dir.glob("192.168.1.50_*.crt"))
+        self.assertEqual(len(certs), 1, list(tls_dir.iterdir()))
+        cert = certs[0]
+        key = cert.with_suffix(".key")
+        self.assertTrue(key.is_file())
+        self.assertEqual(cert.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        enddate = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-enddate"
+        ).stdout.strip()
+        value = " ".join(enddate.split("=", 1)[1].split())
+        parsed = datetime.datetime.strptime(
+            " ".join(value.split()[:4]), "%b %d %H:%M:%S %Y"
+        )
+        self.assertEqual(cert.name, f"192.168.1.50_{parsed:%Y%m%d}.crt")
+        delta = parsed - datetime.datetime.now(datetime.timezone.utc).replace(
+            tzinfo=None
+        )
+        self.assertGreaterEqual(delta.days, 360)
+        self.assertLessEqual(delta.days, 366)
+        subject = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-subject", "-nameopt", "RFC2253"
+        ).stdout
+        self.assertIn("CN=192.168.1.50", subject)
+        san = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"
+        ).stdout
+        self.assertIn("IP Address:192.168.1.50", san)
+        key_text = run_openssl(
+            "pkey", "-in", str(key), "-text", "-noout"
+        ).stdout
+        self.assertTrue(
+            "secp384r1" in key_text or "P-384" in key_text, key_text
+        )
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_host_override_dns_san(self) -> None:
+        _context, hosts, tls_dir = self.prepare(
+            mode="generate",
+            lan_addr_raw="192.168.1.50",
+            bind_address="192.168.1.50",
+            tls_host_raw="phone.example",
+        )
+        self.assertEqual(hosts, ["phone.example"])
+        assert tls_dir is not None
+        cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        subject = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-subject", "-nameopt", "RFC2253"
+        ).stdout
+        self.assertIn("CN=phone.example", subject)
+        san = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"
+        ).stdout
+        self.assertIn("DNS:phone.example", san)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_reuses_valid_pair(self) -> None:
+        _ctx, _hosts, tls_dir = self.prepare(
+            mode="generate",
+            lan_addr_raw="192.168.1.50",
+            bind_address="192.168.1.50",
+            tls_host_raw="phone.example",
+        )
+        assert tls_dir is not None
+        first = sorted(path.name for path in tls_dir.iterdir())
+        cert = next(tls_dir.glob("*.crt"))
+        inode = cert.stat().st_ino
+        _ctx, _hosts, _tls_dir = self.prepare(
+            mode="generate",
+            lan_addr_raw="192.168.1.50",
+            bind_address="192.168.1.50",
+            tls_host_raw="phone.example",
+        )
+        self.assertEqual(sorted(path.name for path in tls_dir.iterdir()), first)
+        self.assertEqual(cert.stat().st_ino, inode)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_regenerates_on_identity_mismatch_and_keeps_others(self) -> None:
+        _ctx, _hosts, tls_dir = self.prepare(
+            mode="generate",
+            lan_addr_raw="192.168.1.50",
+            bind_address="192.168.1.50",
+            tls_host_raw="phone.example",
+        )
+        assert tls_dir is not None
+        generated_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        generated_key = generated_cert.with_suffix(".key")
+        old_cert = tls_dir / "192.168.1.50_20200101.crt"
+        old_key = tls_dir / "192.168.1.50_20200101.key"
+        generated_cert.rename(old_cert)
+        generated_key.rename(old_key)
+        keep = tls_dir / "keep.txt"
+        keep.write_text("user file", encoding="utf-8")
+        _ctx, _hosts, _tls_dir = self.prepare(
+            mode="generate",
+            lan_addr_raw="192.168.1.50",
+            bind_address="192.168.1.50",
+            tls_host_raw="other.example",
+        )
+        self.assertFalse(old_cert.exists())
+        self.assertFalse(old_key.exists())
+        self.assertTrue(keep.exists())
+        new_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        self.assertNotEqual(new_cert, old_cert)
+        subject = run_openssl(
+            "x509", "-in", str(new_cert), "-noout", "-subject", "-nameopt", "RFC2253"
+        ).stdout
+        self.assertIn("CN=other.example", subject)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_regenerates_expired_pair(self) -> None:
+        _ctx, _hosts, tls_dir = self.prepare(
+            mode="generate",
+            lan_addr_raw="192.168.1.50",
+            bind_address="192.168.1.50",
+            tls_host_raw="phone.example",
+        )
+        assert tls_dir is not None
+        cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        key = cert.with_suffix(".key")
+        old_cert = tls_dir / "192.168.1.50_20200101.crt"
+        old_key_path = tls_dir / "192.168.1.50_20200101.key"
+        cert.rename(old_cert)
+        key.rename(old_key_path)
+        old_key = old_key_path.read_bytes()
+        real_run = sandbox._run_openssl
+
+        def fake_run(
+            openssl: str, args: list[str] | tuple[str, ...]
+        ) -> subprocess.CompletedProcess[str]:
+            if "-checkend" in args and str(old_cert) in args:
+                return subprocess.CompletedProcess(
+                    [openssl, *args], 1, "", "certificate has expired"
+                )
+            return real_run(openssl, args)
+
+        with mock.patch.object(sandbox, "_run_openssl", side_effect=fake_run):
+            _ctx, _hosts, _tls_dir = self.prepare(
+                mode="generate",
+                lan_addr_raw="192.168.1.50",
+                bind_address="192.168.1.50",
+                tls_host_raw="phone.example",
+            )
+        self.assertFalse(old_cert.exists())
+        self.assertFalse(old_key_path.exists())
+        new_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        self.assertNotEqual(new_cert, old_cert)
+        new_key = new_cert.with_suffix(".key")
+        self.assertTrue(new_cert.exists())
+        self.assertTrue(new_key.exists())
+        self.assertNotEqual(new_key.read_bytes(), old_key)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_hostname_lan_addr_uses_name_in_san_and_url(self) -> None:
+        _ctx, hosts, tls_dir = self.prepare(
+            mode="generate",
+            lan_addr_raw="phone.example",
+            bind_address="192.168.1.50",
+        )
+        self.assertEqual(hosts, ["phone.example"])
+        assert tls_dir is not None
+        cert = next(tls_dir.glob("phone.example_*.crt"))
+        subject = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-subject", "-nameopt", "RFC2253"
+        ).stdout
+        self.assertIn("CN=phone.example", subject)
+        san = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"
+        ).stdout
+        self.assertIn("DNS:phone.example", san)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_regenerates_on_missing_key(self) -> None:
+        _ctx, _hosts, tls_dir = self.prepare(
+            mode="generate",
+            lan_addr_raw="192.168.1.50",
+            bind_address="192.168.1.50",
+            tls_host_raw="phone.example",
+        )
+        assert tls_dir is not None
+        cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        key = cert.with_suffix(".key")
+        key.unlink()
+        _ctx, _hosts, _tls_dir = self.prepare(
+            mode="generate",
+            lan_addr_raw="192.168.1.50",
+            bind_address="192.168.1.50",
+            tls_host_raw="phone.example",
+        )
+        new_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        self.assertTrue(new_cert.with_suffix(".key").is_file())
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_project_shared_and_off_directories(self) -> None:
+        _ctx, _hosts, project_dir = self.prepare(
+            mode="generate",
+            identity_scope="project",
+            project_key="proj",
+        )
+        assert project_dir is not None
+        self.assertEqual(project_dir, self.root / "projects/proj/tls")
+        _ctx, _hosts, shared_dir = self.prepare(
+            mode="generate",
+            identity_scope="shared",
+            project_key="proj",
+        )
+        assert shared_dir is not None
+        self.assertEqual(shared_dir, self.root / "tls")
+        _ctx, _hosts, off_dir = self.prepare(
+            mode="generate",
+            identity_scope="off",
+            project_key="other",
+        )
+        assert off_dir is not None
+        self.assertEqual(off_dir, self.root / "projects/other/tls")
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_wildcard_sans_and_advertised_hosts(self) -> None:
+        with mock.patch.object(
+            sandbox, "lan_pairing_addresses", return_value=["192.168.1.50", "10.0.0.5"]
+        ):
+            _ctx, hosts, tls_dir = self.prepare(
+                mode="generate",
+                lan_addr_raw="0.0.0.0",
+                bind_address="0.0.0.0",
+                tls_host_raw="phone.example",
+            )
+        self.assertEqual(hosts, ["phone.example", "192.168.1.50", "10.0.0.5"])
+        assert tls_dir is not None
+        cert = next(tls_dir.glob("0.0.0.0_*.crt"))
+        san = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"
+        ).stdout
+        self.assertIn("DNS:phone.example", san)
+        self.assertIn("IP Address:192.168.1.50", san)
+        self.assertIn("IP Address:10.0.0.5", san)
 
 
 class IdentityConfigTest(unittest.TestCase):
@@ -4381,9 +5350,15 @@ class LanRelayTest(unittest.TestCase):
                 except OSError:
                     return
 
-    def start_relay(self, upstream_port: int) -> sandbox.LanRelay:
+    def start_relay(
+        self, upstream_port: int, *, ssl_context: ssl.SSLContext | None = None
+    ) -> sandbox.LanRelay:
         relay = sandbox.LanRelay(
-            "127.0.0.1", 0, upstream_port, self.root / "lan.log"
+            "127.0.0.1",
+            0,
+            upstream_port,
+            self.root / "lan.log",
+            ssl_context=ssl_context,
         )
         relay.start()
         self.addCleanup(relay.stop)
@@ -4503,6 +5478,55 @@ class LanRelayTest(unittest.TestCase):
             client.settimeout(5)
             client.sendall(b"late upstream")
             self.assertEqual(client.recv(4096), b"late upstream")
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_tls_handshake_round_trip(self) -> None:
+        cert, key = make_openssl_cert(self.root / "certs")
+        context = sandbox.build_tls_context(cert, key)
+        relay = self.start_relay(self.echo_upstream(), ssl_context=context)
+        client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection(("127.0.0.1", relay.port), timeout=3) as raw:
+            raw.settimeout(3)
+            with client_ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+                tls.sendall(b"hello tls")
+                self.assertEqual(tls.recv(4096), b"hello tls")
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_tls_fullchain_is_presented(self) -> None:
+        fullchain, key, root = make_cert_chain(self.root / "chain")
+        context = sandbox.build_tls_context(fullchain, key)
+        relay = self.start_relay(self.echo_upstream(), ssl_context=context)
+        client_ctx = ssl.create_default_context(cafile=str(root))
+        with socket.create_connection(("127.0.0.1", relay.port), timeout=3) as raw:
+            raw.settimeout(3)
+            with client_ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+                tls.sendall(b"fullchain")
+                self.assertEqual(tls.recv(4096), b"fullchain")
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_tls_handshake_failure_is_logged_and_relay_survives(self) -> None:
+        cert, key = make_openssl_cert(self.root / "certs")
+        context = sandbox.build_tls_context(cert, key)
+        relay = self.start_relay(self.echo_upstream(), ssl_context=context)
+        with socket.create_connection(("127.0.0.1", relay.port), timeout=2) as raw:
+            raw.sendall(b"not a tls client\r\n")
+        log_path = self.root / "lan.log"
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if log_path.exists() and "ERROR" in log_path.read_text(encoding="utf-8"):
+                break
+            time.sleep(0.05)
+        self.assertIn("ERROR", log_path.read_text(encoding="utf-8"))
+        client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+        with socket.create_connection(("127.0.0.1", relay.port), timeout=3) as raw:
+            raw.settimeout(3)
+            with client_ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+                tls.sendall(b"still alive")
+                self.assertEqual(tls.recv(4096), b"still alive")
 
 
 REMOTE_INSPECT_STUB = f"""#!{sys.executable}

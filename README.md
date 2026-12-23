@@ -12,6 +12,7 @@ Run the [opencode](https://opencode.ai) CLI inside a [bubblewrap](https://github
 - **Network isolation in three modes.** `proxy` (allowlisted `CONNECT` proxy, default), `offline` (loopback only), or `host` (legacy, shared network).
 - **Host allowlist.** Exact hosts and `*.domain` wildcards, enforced by a host-side asyncio proxy. Even allowlisted names are refused if they resolve to private/reserved ranges.
 - **Persistent remote/LAN endpoints.** Optionally keep the sandbox password, OpenTunnel identity/route and LAN address across runs (`project.identity: project|shared`) with `pairing.mode: remote|lan`, so paired clients reconnect. Pairing modes are opt-in and mutually exclusive; a plain run (`pairing.mode: off`) still has no inbound listener.
+- **LAN TLS.** Optional TLS termination at the host-side LAN relay (`pairing.tls.mode: off|generate|on`) keeps the LAN password and traffic off plain HTTP. Generated self-signed certificates are host-only (`projects/<key>/tls/`); user-supplied cert/key are never bound into the sandbox.
 - **Transport backends.** `pasta` (splice-only, egress limited to the proxy) by default; `slirp4netns` as an opt-in fallback with an automatic nftables egress lock when `nft`/`nsenter` are present.
 - **Defense in depth.** A hand-built seccomp BPF filter passed to `bwrap --seccomp` (toggle with `OPENCODE_SANDBOX_RUNTIME_SECCOMP=0`).
 - **Tidy isolation.** Read-only `~/.config/opencode`, cleared environment, `O_NOFOLLOW` + `0600`/`0700` files, PID-suffixed per-run state so concurrent launches don't clash, and stale-artifact sweeping for SIGKILL debris.
@@ -25,9 +26,9 @@ flowchart TB
         Config["env vars + YAML config<br/>(user, project)"]
         subgraph Services["Host-side services"]
             Proxy["SandboxProxy<br/>HTTPS CONNECT allowlist<br/>127.0.0.1:proxy_port"]
-            LAN["LanRelay (opt-in)<br/>LAN IP:port"]
+            LAN["LanRelay (opt-in)<br/>LAN IP:port<br/>optional TLS"]
         end
-        State["~/.local/state/opencode-sandbox/<br/>password, identity (0600)"]
+        State["~/.local/state/opencode-sandbox/<br/>projects/&lt;key&gt;/ state, identity, tls (0600)"]
         Bwrap["bubblewrap (bwrap)<br/>namespaces, mounts, seccomp"]
     end
 
@@ -48,7 +49,7 @@ flowchart TB
     Helper -->|"only proxy port"| Proxy
     Proxy --> Internet
     Helper -.->|"slirp4netns only:<br/>NAT, weaker"| Internet
-    LAN -.->|"HTTP + Basic auth"| Opencode
+    LAN -.->|"HTTP(S) + Basic auth"| Opencode
 ```
 
 <details>
@@ -73,8 +74,9 @@ flowchart TB
  |           v                                    |
  |   Internet (exact / *.domain allowlist)        |
  |                                                |
- |  LanRelay --------HTTP + Basic auth--> sandbox |
+ |  LanRelay --------HTTP(S) + Basic auth> sandbox|
  |  ~/.local/state/opencode-sandbox/ (0600)       |
+ |    projects/<key>/...  identity/  tls/         |
  +------------------------------------------------+
 
   opt-in only: pairing.mode remote/lan; "slirp4netns" backend can also
@@ -102,6 +104,7 @@ Key points:
 - Python 3.10 or newer.
 - `opencode` on `PATH`.
 - **Network backends** (for `proxy` mode): `pasta` from the `passt` package (default, required unless you opt into `slirp4netns`). Optionally `slirp4netns`; and `nft` + `nsenter` to lock egress when using it.
+- **OpenSSL** (optional, for `pairing.tls.mode: generate`).
 
 ## Install
 
@@ -201,12 +204,38 @@ non-zero before the proxy, relay and sandbox start; the resolved address must
 also pass a bindability probe. The port comes from
 `OPENCODE_SANDBOX_NETWORK_PORT` / `network.port` or is auto-claimed.
 
-The launcher prints the stable `LAN: http://<ip>:<port>` URL. Inside the
-sandboxed opencode TUI invoke `/terminal` and run
-`opencode pair --url http://<lan_addr>:<port>` to pair. LAN traffic is plain
-HTTP protected only by the sandbox password (sniffable on the network); the
-relay only forwards to the fixed sandbox port and does not widen egress.
-`pairing.lan_addr: private` is dynamic and never written back to YAML.
+The launcher prints the stable `LAN: http://<ip>:<port>` URL (or `https://`
+when `pairing.tls` is enabled). Inside the sandboxed opencode TUI invoke
+`/terminal` and run `opencode pair --url http://<lan_addr>:<port>` to pair (use
+`https://...` with TLS). Without TLS, LAN traffic is plain HTTP protected only
+by the sandbox password (sniffable on the network); the relay only forwards to
+the fixed sandbox port and does not widen egress. `pairing.lan_addr: private`
+is dynamic and never written back to YAML.
+
+#### LAN TLS (`pairing.tls`)
+
+Terminate TLS at the host-side relay (the sandboxed server stays plain HTTP on
+loopback; cert/key never enter the sandbox):
+
+```yaml
+pairing:
+  mode: lan
+  tls:
+    mode: generate        # off (default) | generate | on
+    host: ""              # optional hostname/IP override; mandatory for
+                          # generate with lan_addr: 0.0.0.0
+    cert: ""              # mode=on only; leaf or fullchain PEM
+    key: ""               # mode=on only
+```
+
+Or via env: `OPENCODE_SANDBOX_PAIRING_TLS_MODE`, `..._HOST`, `..._CERT`,
+`..._KEY`. `mode: generate` needs `openssl` and writes a self-signed EC P-384
+certificate (CN/SAN for the effective host, one-year validity) to
+`~/.local/state/opencode-sandbox/projects/<project.key>/tls/` (`.../tls/` for
+shared identity), reusing a valid unexpired matching pair and regenerating on
+expiry or identity change. `mode: on` loads the supplied cert/key and fails
+closed when missing or mismatched (only when `pairing.mode: lan`). TLS is off
+by default; `host`/`cert`/`key` are ignored when `mode: off`.
 
 ## Configuration
 
@@ -225,13 +254,14 @@ bind-mounted read-only into the sandbox (an empty read-only placeholder when it
 is absent): the sandboxed workload can neither modify nor create it, and any
 write-back (the persistent port) happens host-side before the sandbox starts.
 The file is parsed with a small built-in YAML-subset reader (comments, scalars,
-booleans, ints/floats, quoted strings, block/flow lists and one level of nested
-mapping; no deeper nesting, anchors or tabs). Unknown groups/keys, wrong types
-and malformed YAML are fatal.
+booleans, ints/floats, quoted strings, block/flow lists and nested mappings up
+to `pairing.tls`; no deeper nesting, anchors or tabs). Unknown groups/keys,
+wrong types and malformed YAML are fatal.
 
-Settings are grouped one level deep (`<group>.<leaf>`); each leaf maps to
-`OPENCODE_SANDBOX_<GROUP>_<LEAF>`. Flat (pre-grouping) keys are rejected as
-unknown. Identity reset is environment-only
+Settings are grouped by `<group>.<leaf>` (plus the nested `pairing.tls.<leaf>`);
+each leaf maps to `OPENCODE_SANDBOX_<GROUP>_<LEAF>` (e.g.
+`pairing.tls.mode` -> `OPENCODE_SANDBOX_PAIRING_TLS_MODE`). Flat (pre-grouping)
+keys are rejected as unknown. Identity reset is environment-only
 (`OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1`) and is not a YAML key.
 
 The sandboxed process starts from a cleared environment: only `HOME`, `PATH`,
@@ -266,10 +296,18 @@ confidentiality boundary:
   are never bound into the sandbox; only the OpenTunnel key/certificate
   directory is exposed there (writable). The sandbox password and route are
   launcher-owned `0600` files, distinct from the host password.
-- LAN access is plain HTTP with Basic auth: the password and session data are
-  sniffable by anyone on the same network, and `0.0.0.0` exposes on every
-  interface. The relay forwards only to the fixed sandbox port, so it does not
-  widen egress. Prefer `pairing.lan_addr: private` or an explicit LAN address.
+- LAN access is plain HTTP with Basic auth unless `pairing.tls` is enabled: the
+  password and session data are sniffable by anyone on the same network, and
+  `0.0.0.0` exposes on every interface. The relay forwards only to the fixed
+  sandbox port, so it does not widen egress. Prefer `pairing.lan_addr: private`
+  or an explicit LAN address, and enable `pairing.tls` on untrusted networks.
+  Generated certificates and supplied cert/key stay host-side and are never
+  bound into the sandbox; generated project TLS directories are masked out of
+  the sandbox state bind.
+- Project state lives under `~/.local/state/opencode-sandbox/projects/<key>/`;
+  old flat `opencode-sandbox/<key>` directories are ignored and left untouched.
+  `projects` and `tls` are reserved top-level names alongside `identity`,
+  `pair`, and `proxy`.
 - Remote pairing (`pairing.mode: remote`) adds the OpenTunnel hosts to the
   proxy allowlist, gives the sandbox a writable copy of the config directory,
   and exposes the sandbox server to the internet through OpenTunnel. Pairing is

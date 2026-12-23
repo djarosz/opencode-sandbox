@@ -35,9 +35,9 @@ Environment variables:
       path)>`, with spaces and other disallowed characters in the basename
       replaced by `_` and the basename capped at 47 characters.
       Must match [A-Za-z0-9][A-Za-z0-9._-]{0,63} and must not be `identity`,
-      `proxy` or `pair` (reserved launcher-owned entries under the sandbox root);
-      the key
-      becomes a single path component under ~/.local/state/opencode-sandbox.
+      `proxy`, `pair`, `projects` or `tls` (reserved launcher-owned entries
+      under the sandbox root); the key becomes a single path component under
+      ~/.local/state/opencode-sandbox/projects/.
   OPENCODE_SANDBOX_NETWORK_PORT
       Port for the in-sandbox opencode server.
       Default: random free port in range 42000-49999.
@@ -65,10 +65,13 @@ Environment variables:
                  Requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta
                  backend. The launcher publishes the sandbox server on host
                  loopback and forwards to it from OPENCODE_SANDBOX_PAIRING_LAN_ADDR.
-                 Traffic is plain HTTP protected only by the sandbox password.
+                 Traffic is plain HTTP unless pairing.tls is enabled (TLS is
+                 terminated by the host relay; protected only by the sandbox
+                 password otherwise).
       Pairing is done inside the sandboxed opencode TUI via /terminal:
       `opencode pair --remote` for remote mode, or
-      `opencode pair --url http://<lan_addr>:<port>` for LAN mode.
+      `opencode pair --url http://<lan_addr>:<port>` for LAN mode (use
+      https:// when TLS is enabled).
   OPENCODE_SANDBOX_PAIRING_LAN_ADDR
       LAN bind address for pairing.mode=lan: an IPv4 literal, `private` (the
       discovered private IPv4 LAN address), or a DNS hostname resolved to an
@@ -86,6 +89,29 @@ Environment variables:
   OPENCODE_SANDBOX_PAIRING_LAN_CORS
       Space- or comma-separated http(s) origins allowed for browser clients on
       the LAN (written as the service config `cors` array). Empty by default.
+  OPENCODE_SANDBOX_PAIRING_TLS_MODE
+      TLS termination at the host-side LAN relay (pairing.mode=lan only):
+        off      - plain HTTP (default)
+        generate - self-signed EC P-384 certificate (CN/SAN from
+                   OPENCODE_SANDBOX_PAIRING_TLS_HOST or pairing.lan_addr;
+                   requires openssl); stored host-only under
+                   ~/.local/state/opencode-sandbox/projects/<key>/tls/ (or
+                   ~/.local/state/opencode-sandbox/tls/ for shared identity),
+                   never bound into the sandbox
+        on       - load OPENCODE_SANDBOX_PAIRING_TLS_CERT and
+                   OPENCODE_SANDBOX_PAIRING_TLS_KEY (cert may be a fullchain
+                   PEM); fail closed on missing/invalid/mismatched pair
+  OPENCODE_SANDBOX_PAIRING_TLS_HOST
+      Optional hostname or IP override for the advertised https:// URL and
+      generated certificate CN/SAN. Mandatory for mode=generate when
+      OPENCODE_SANDBOX_PAIRING_LAN_ADDR=0.0.0.0 (wildcard bind).
+  OPENCODE_SANDBOX_PAIRING_TLS_CERT
+      Path to the certificate/fullchain PEM for pairing.tls.mode=on. `~`
+      expands; relative paths resolve from the project directory. Ignored
+      for mode=off/generate. Required when pairing.mode=lan and mode=on.
+  OPENCODE_SANDBOX_PAIRING_TLS_KEY
+      Path to the private key PEM for pairing.tls.mode=on. Ignored for
+      mode=off/generate. Required when pairing.mode=lan and mode=on.
   OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET
       Set to "1" to remove the selected scope's persisted password and
       OpenTunnel identity (forcing a new password/route on the next run) while
@@ -133,23 +159,26 @@ Configuration files:
   read-only into the sandbox (an empty read-only placeholder is mounted when
   it is absent): the sandboxed workload can neither modify nor create it, and
   any write-back (the persistent port) happens host-side before the sandbox
-  starts. Settings are grouped one level deep under four groups:
+  starts. Settings are grouped under four groups (plus the nested pairing.tls
+  group):
     network: mode (proxy|offline|host), backend (pasta|slirp4netns),
       allow_hosts (string or list), port (int), tunnel_idle (number, seconds);
     pairing: mode (off|remote|lan), lan_addr (IPv4|private|hostname),
-      lan_cors (string or list);
+      lan_cors (string or list), tls: mode (off|generate|on), host (IP or
+      hostname), cert (path), key (path);
     project: key (state-dir key), identity (project|shared|off);
     runtime: seccomp (bool), tty (isolated|shared), extra_env (string or list).
   Each leaf maps to the matching OPENCODE_SANDBOX_<GROUP>_<LEAF> env var
-  (e.g. network.mode <-> OPENCODE_SANDBOX_NETWORK_MODE); the pre-grouping
+  (e.g. network.mode <-> OPENCODE_SANDBOX_NETWORK_MODE; nested pairing.tls.mode
+  <-> OPENCODE_SANDBOX_PAIRING_TLS_MODE); the pre-grouping
   OPENCODE_SANDBOX_<LEAF> names are rejected (naming the replacement) rather
   than staying silently inert. Real environment variables always take
   precedence over file values. Unknown groups/keys, wrong types and malformed
   YAML are fatal; a childless group header is an empty no-op group. Leaves
   must sit at their group's pinned indent (a mis-indented line fails closed).
   The file is parsed by a small built-in YAML-subset reader (comments, scalars,
-  block/flow lists and one level of nested mapping; no deeper nesting, anchors
-  or tabs).
+  block/flow lists and nested mappings up to pairing.tls; no deeper nesting,
+  anchors or tabs).
 
 The sandboxed process starts from a cleared environment: only HOME, PATH,
 SDKMAN_DIR, JAVA_HOME, the proxy variables and a small locale/terminal
@@ -160,13 +189,19 @@ remote or lan) that password is reused across runs so clients stay paired.
 
 Pairing is performed inside the sandboxed opencode TUI via /terminal:
 `opencode pair --remote` for pairing.mode=remote, or
-`opencode pair --url http://<lan_addr>:<port>` for pairing.mode=lan. The
+`opencode pair --url http://<lan_addr>:<port>` for pairing.mode=lan (the
+advertised URL becomes `https://<host>:<port>` when pairing.tls is enabled;
+LAN TLS is terminated by the host relay and cert/key stay host-only). The
 launcher does not create pairing links, codes or QR files host-side. For
 pairing.mode=remote the launcher injects a stable remote route label; the
 sandbox server establishes the tunnel on startup. For pairing.mode=lan the
 launcher publishes the sandbox server on host loopback through pasta, runs the
-host LAN relay and prints the stable LAN URL(s); the relay only forwards to
-that fixed upstream and does not widen egress.
+host LAN relay and prints the stable LAN URL(s); with pairing.tls the relay
+terminates TLS and the generated certificate/private key remain host-only
+(project scope: ~/.local/state/opencode-sandbox/projects/<key>/tls/, masked
+out of the sandbox state bind; shared scope:
+~/.local/state/opencode-sandbox/tls/). The relay only forwards to that fixed
+upstream and does not widen egress.
 
 Without pairing.mode remote or lan the launcher creates no identity store, takes no
 identity lock, starts no LAN relay, claims no port and writes no config: the
@@ -198,6 +233,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import fcntl
 import fnmatch
 import hashlib
@@ -212,6 +248,7 @@ import select
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import struct
 import subprocess  # nosec B404  # argv-only use, never shell=True
@@ -253,6 +290,13 @@ REMOTE_PAIR_ALLOW_HOSTS = "opentunnel.xyz *.opentunnel.xyz *.anomalyco.workers.d
 PAIRING_MODES = ("off", "remote", "lan")
 DEFAULT_PAIRING_MODE = "off"
 DEFAULT_LAN_ADDR = "127.0.0.1"
+TLS_MODES = ("off", "generate", "on")
+DEFAULT_TLS_MODE = "off"
+TLS_HOST_ENV = "OPENCODE_SANDBOX_PAIRING_TLS_HOST"
+TLS_CERT_ENV = "OPENCODE_SANDBOX_PAIRING_TLS_CERT"
+TLS_KEY_ENV = "OPENCODE_SANDBOX_PAIRING_TLS_KEY"
+PROJECTS_DIR_NAME = "projects"
+TLS_DIR_NAME = "tls"
 
 # Persistent identity settings (identity/persistent-connections.md). Pairing
 # defaults to off: without pairing.mode remote or lan the launcher creates no
@@ -316,10 +360,12 @@ CONNECT_TIMEOUT = 10.0
 
 # Sandbox state key: must stay a single path component (no separators, no "..").
 KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-# Top-level SANDBOX_ROOT entries owned by the launcher. A project key becomes a
-# sibling path component, so it must never collide with these (binding
-# SANDBOX_ROOT/identity into the sandbox would expose every persisted identity).
-RESERVED_KEYS = frozenset({"identity", "pair", "proxy"})
+# Top-level SANDBOX_ROOT entries owned by the launcher. A project key is used
+# under projects/, and legacy/reserved names must never collide with these
+# (binding SANDBOX_ROOT/identity into the sandbox would expose every identity).
+RESERVED_KEYS = frozenset(
+    {"identity", "pair", "proxy", PROJECTS_DIR_NAME, TLS_DIR_NAME}
+)
 
 # Never reachable through the proxy even if a hostname resolves there.
 # Deliberate over-blocks: 192.0.0.9/.10 are IANA-global but sit inside
@@ -414,14 +460,17 @@ RESERVED_ENV = frozenset(
 # untrusted repository content, so it is bound read-only into the sandbox (see
 # main()) and any write-back is host-side before the sandbox starts.
 CONFIG_FILE_NAME = "opencode-sandbox.yaml"
-# YAML settings are grouped one level deep. A leaf is addressed internally as
-# ``group.leaf`` (dotted) and maps 1:1 to an OPENCODE_SANDBOX_* env var.
+# YAML settings are grouped (``group.leaf``, plus nested ``pairing.tls.leaf``)
+# and each leaf maps 1:1 to an OPENCODE_SANDBOX_* env var.
 CONFIG_GROUPS: dict[str, tuple[str, ...]] = {
     "network": ("mode", "backend", "allow_hosts", "port", "tunnel_idle"),
     "pairing": ("mode", "lan_addr", "lan_cors"),
+    "pairing.tls": ("mode", "host", "cert", "key"),
     "project": ("key", "identity"),
     "runtime": ("seccomp", "tty", "extra_env"),
 }
+# The only nested mapping allowed by the YAML subset reader (pairing -> tls).
+CONFIG_NESTED_GROUPS = frozenset({"pairing.tls"})
 CONFIG_KEY_ENV: dict[str, str] = {
     "network.mode": "OPENCODE_SANDBOX_NETWORK_MODE",
     "network.backend": "OPENCODE_SANDBOX_NETWORK_BACKEND",
@@ -431,6 +480,10 @@ CONFIG_KEY_ENV: dict[str, str] = {
     "pairing.mode": "OPENCODE_SANDBOX_PAIRING_MODE",
     "pairing.lan_addr": "OPENCODE_SANDBOX_PAIRING_LAN_ADDR",
     "pairing.lan_cors": "OPENCODE_SANDBOX_PAIRING_LAN_CORS",
+    "pairing.tls.mode": "OPENCODE_SANDBOX_PAIRING_TLS_MODE",
+    "pairing.tls.host": "OPENCODE_SANDBOX_PAIRING_TLS_HOST",
+    "pairing.tls.cert": "OPENCODE_SANDBOX_PAIRING_TLS_CERT",
+    "pairing.tls.key": "OPENCODE_SANDBOX_PAIRING_TLS_KEY",
     "project.key": "OPENCODE_SANDBOX_PROJECT_KEY",
     "project.identity": "OPENCODE_SANDBOX_PROJECT_IDENTITY",
     "runtime.seccomp": "OPENCODE_SANDBOX_RUNTIME_SECCOMP",
@@ -933,24 +986,25 @@ def _parse_yaml_value(raw: str, source: str, lineno: int) -> object:
 
 
 def parse_sandbox_yaml(text: str, source: str = "<config>") -> dict[str, object]:
-    """Parse the documented YAML subset into a one-level-nested mapping.
+    """Parse the documented YAML subset into a nested mapping.
 
     Supports comments, scalar values, booleans, ints/floats, quoted strings,
-    block lists, one-line flow lists and a single level of nested mappings (a
-    group key whose indented children are leaves). Deeper nesting, anchors,
+    block lists, one-line flow lists and nested mappings: the four top-level
+    groups plus the nested ``pairing.tls`` group. Deeper nesting, anchors,
     aliases and tags are not supported and fail closed.
     """
-    data: dict[str, object] = {}
-    # Top-level key whose value was not inline (empty rest): it may become a
-    # block list, a nested mapping, or an empty mapping when nothing follows.
-    open_key: str | None = None
-    open_is_group: bool | None = None  # None undecided, True mapping, False list
-    open_indent = 0
-    open_list: list[object] | None = None
-    group_map: dict[str, object] | None = None
-    group_indent: int | None = None  # indent pinned by the open group's first leaf
-    leaf_key: str | None = None  # group leaf whose block list is being read
-    leaf_indent = 0
+    lines: list[tuple[int, int, str]] = []
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        leading = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
+        if "\t" in leading:
+            raise YamlSubsetError(
+                f"{source}:{lineno}: tabs are not allowed for indentation"
+            )
+        line = _strip_yaml_comment(raw_line).rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        lines.append((lineno, indent, line.strip()))
 
     def fail(lineno: int, message: str) -> NoReturn:
         raise YamlSubsetError(f"{source}:{lineno}: {message}")
@@ -964,99 +1018,73 @@ def parse_sandbox_yaml(text: str, source: str = "<config>") -> dict[str, object]
             fail(lineno, f"invalid key {key!r}")
         return key, rest.strip()
 
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
-        leading = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
-        if "\t" in leading:
-            fail(lineno, "tabs are not allowed for indentation")
-        line = _strip_yaml_comment(raw_line).rstrip()
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if stripped == "-" or stripped.startswith("- "):
-            item_raw = stripped[1:].strip()
-            if not item_raw:
-                fail(lineno, "empty list item")
-            if ": " in item_raw and not item_raw.startswith(('"', "'")):
-                # A "- key: value" item is a nested mapping in real YAML; the
-                # subset parses list items as scalars only, so fail closed
-                # instead of silently storing the literal "key: value".
-                fail(lineno, "list items must be scalars, not mappings")
-            item = _parse_yaml_scalar(item_raw, source, lineno)
-            if leaf_key is not None and indent >= leaf_indent:
-                if group_map is None:
-                    fail(lineno, "internal: group not open")
-                leaf_list = group_map[leaf_key]
-                if not isinstance(leaf_list, list):
-                    fail(lineno, "internal: leaf is not a list")
-                leaf_list.append(item)
+    def parse_mapping(
+        indent: int, path: str, pos: int
+    ) -> tuple[dict[str, object], int]:
+        mapping: dict[str, object] = {}
+        while pos < len(lines):
+            lineno, line_indent, stripped = lines[pos]
+            if line_indent < indent:
+                break
+            if line_indent > indent:
+                fail(lineno, "unexpected indentation")
+            if stripped == "-" or stripped.startswith("- "):
+                fail(lineno, "list item without a mapping key")
+            key, rest = parse_key(stripped, lineno)
+            if key in mapping:
+                fail(lineno, f"duplicate key {key!r}")
+            flat = f"{path}.{key}" if path else key
+            pos += 1
+            if rest:
+                mapping[key] = _parse_yaml_value(rest, source, lineno)
                 continue
-            if (
-                open_key is not None
-                and open_is_group is not True
-                and indent >= open_indent
-            ):
-                if open_is_group is None:
-                    open_is_group = False
-                    open_list = []
-                    data[open_key] = open_list
-                if open_list is None:
-                    fail(lineno, "internal: list not open")
-                open_list.append(item)
-                continue
-            fail(lineno, "list item without a mapping key")
-        # key: value line
-        key, rest = parse_key(stripped, lineno)
-        if indent == 0:
-            if open_key is not None and open_is_group is None:
+            # Empty value: decide from the next line whether this is a block
+            # list, a nested mapping (pairing.tls only) or an empty value.
+            if pos < len(lines):
+                next_lineno, next_indent, next_stripped = lines[pos]
+                is_list_item = next_stripped == "-" or next_stripped.startswith("- ")
+                if is_list_item and next_indent >= indent:
+                    items: list[object] = []
+                    while pos < len(lines):
+                        item_lineno, item_indent, item_stripped = lines[pos]
+                        if item_indent < indent or not (
+                            item_stripped == "-"
+                            or item_stripped.startswith("- ")
+                        ):
+                            break
+                        item_raw = item_stripped[1:].strip()
+                        if not item_raw:
+                            fail(item_lineno, "empty list item")
+                        if ": " in item_raw and not item_raw.startswith(('"', "'")):
+                            # A "- key: value" item is a nested mapping in real
+                            # YAML; the subset parses list items as scalars
+                            # only, so fail closed instead of storing the
+                            # literal "key: value".
+                            fail(
+                                item_lineno,
+                                "list items must be scalars, not mappings",
+                            )
+                        items.append(
+                            _parse_yaml_scalar(item_raw, source, item_lineno)
+                        )
+                        pos += 1
+                    mapping[key] = items
+                    continue
+                if next_indent > indent:
+                    if path and flat not in CONFIG_NESTED_GROUPS:
+                        fail(next_lineno, "nested mappings are deeper than one level")
+                    nested, pos = parse_mapping(next_indent, flat, pos)
+                    mapping[key] = nested
+                    continue
+            if flat in CONFIG_NESTED_GROUPS or not path:
                 # A childless group header is an empty (no-op) group, not an
                 # empty list: real YAML treats "network:" as null here.
-                data[open_key] = {}
-            open_key = None
-            open_is_group = None
-            open_list = None
-            group_map = None
-            group_indent = None
-            leaf_key = None
-            if key in data:
-                fail(lineno, f"duplicate key {key!r}")
-            if rest:
-                data[key] = _parse_yaml_value(rest, source, lineno)
+                mapping[key] = {}
             else:
-                open_key = key
-                open_indent = indent
-            continue
-        # indented line: child of a nested mapping
-        if open_key is None:
-            fail(lineno, "unexpected indentation")
-        if leaf_key is not None and indent > leaf_indent:
-            fail(lineno, "nested mappings are deeper than one level")
-        if open_is_group is False:
-            fail(lineno, "expected a list item")
-        if open_is_group is None:
-            open_is_group = True
-            group_map = {}
-            group_indent = indent
-            data[open_key] = group_map
-        if group_map is None:
-            fail(lineno, "internal: group not open")
-        if indent != group_indent:
-            # Every leaf of a group sits at the indent pinned by its first
-            # leaf; a mis-indented line is a typo that would otherwise be
-            # silently applied as a sibling leaf (fail closed).
-            fail(lineno, "mis-indented group leaf")
-        leaf_key = None
-        if key in group_map:
-            fail(lineno, f"duplicate key {key!r}")
-        if rest:
-            group_map[key] = _parse_yaml_value(rest, source, lineno)
-        else:
-            leaf_list = []
-            group_map[key] = leaf_list
-            leaf_key = key
-            leaf_indent = indent
-    if open_key is not None and open_is_group is None:
-        data[open_key] = {}
+                mapping[key] = []
+        return mapping, pos
+
+    data, _pos = parse_mapping(0, "", 0)
     return data
 
 
@@ -1069,6 +1097,10 @@ def _config_file_value(key: str, value: object, source: str) -> str:
         "network.backend",
         "pairing.mode",
         "pairing.lan_addr",
+        "pairing.tls.mode",
+        "pairing.tls.host",
+        "pairing.tls.cert",
+        "pairing.tls.key",
         "project.key",
         "project.identity",
         "runtime.tty",
@@ -1122,6 +1154,24 @@ def read_sandbox_config_file(path: Path) -> dict[str, str]:
             )
         for leaf, value in mapping.items():
             flat = f"{group}.{leaf}"
+            if flat in CONFIG_NESTED_GROUPS:
+                if not isinstance(value, dict):
+                    die(
+                        f"invalid config group {flat!r} in {source} "
+                        "(expected a mapping of settings)"
+                    )
+                for subleaf, subvalue in value.items():
+                    subflat = f"{flat}.{subleaf}"
+                    if (
+                        subleaf not in CONFIG_GROUPS[flat]
+                        or subflat not in CONFIG_KEY_ENV
+                    ):
+                        die(
+                            f"unknown config key {subflat!r} in {source} "
+                            f"(supported: {', '.join(CONFIG_KEY_ENV)})"
+                        )
+                    result[subflat] = _config_file_value(subflat, subvalue, source)
+                continue
             if leaf not in CONFIG_GROUPS[group] or flat not in CONFIG_KEY_ENV:
                 die(
                     f"unknown config key {flat!r} in {source} "
@@ -1245,6 +1295,17 @@ def selected_pairing_mode() -> str:
         die(
             f"invalid OPENCODE_SANDBOX_PAIRING_MODE: {raw!r} "
             f"(expected {'|'.join(PAIRING_MODES)})"
+        )
+    return raw
+
+
+def selected_tls_mode() -> str:
+    """LAN pairing TLS mode: ``off`` (default), ``generate`` or ``on``."""
+    raw = os.environ.get("OPENCODE_SANDBOX_PAIRING_TLS_MODE", DEFAULT_TLS_MODE)
+    if raw not in TLS_MODES:
+        die(
+            f"invalid OPENCODE_SANDBOX_PAIRING_TLS_MODE: {raw!r} "
+            f"(expected {'|'.join(TLS_MODES)})"
         )
     return raw
 
@@ -1391,21 +1452,30 @@ def lan_pairing_addresses(address: str) -> list[str]:
     return addresses
 
 
-def print_lan_pairing(address: str, port: int, cors: Sequence[str]) -> None:
+def print_lan_pairing(
+    hosts: Sequence[str], port: int, cors: Sequence[str], *, tls: bool = False
+) -> None:
     """Print the stable LAN URL(s) and CORS hint."""
-    addresses = lan_pairing_addresses(address)
-    if not addresses:
+    scheme = "https" if tls else "http"
+    if not hosts:
         print(
             "warning: LAN access is bound to 0.0.0.0 but no private IPv4 "
             "address was found to advertise; use the host address explicitly",
             file=sys.stderr,
         )
-    for ip in addresses:
-        print(f"LAN: http://{ip}:{port}", file=sys.stderr)
+    for host in hosts:
+        print(f"LAN: {scheme}://{host}:{port}", file=sys.stderr)
+    if tls:
+        for host in hosts:
+            print(
+                "hint: pair inside the sandbox via /terminal: "
+                f"opencode pair --url https://{host}:{port}",
+                file=sys.stderr,
+            )
     if not cors:
         print(
             "hint: browser clients need OPENCODE_SANDBOX_PAIRING_LAN_CORS set to "
-            "their origin",
+            f"their {scheme}:// origin",
             file=sys.stderr,
         )
 
@@ -1465,6 +1535,481 @@ def valid_hostname(value: str) -> bool:
     if not value or len(value) > 253 or value.endswith("."):
         return False
     return all(HOSTNAME_LABEL_PATTERN.fullmatch(label) for label in value.split("."))
+
+
+def valid_tls_host(value: str) -> bool:
+    """True for an IP literal or a valid DNS hostname."""
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return valid_hostname(value.lower())
+    return True
+
+
+def tls_dir_path(scope: str, project_key: str) -> Path:
+    """Host-only TLS directory: shared root or per-project under projects/."""
+    if scope == "shared":
+        return SANDBOX_ROOT / TLS_DIR_NAME
+    return SANDBOX_ROOT / PROJECTS_DIR_NAME / project_key / TLS_DIR_NAME
+
+
+def resolve_tls_path(raw: str, project_dir: Path) -> Path:
+    """Expand ``~`` and resolve a relative cert/key path from the project dir."""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = project_dir / path
+    return path
+
+
+def lan_advertised_hosts(
+    lan_addr_raw: str,
+    bind_address: str,
+    tls_active: bool,
+    tls_host: str,
+) -> list[str]:
+    """Hostnames/IPs to advertise for the LAN URL (scheme handled by caller)."""
+    host_override = tls_host.strip()
+    if tls_active and host_override:
+        hosts = [host_override]
+        if bind_address == "0.0.0.0":  # nosec B104  # sentinel compare
+            for address in lan_pairing_addresses(bind_address):
+                if address not in hosts:
+                    hosts.append(address)
+        return hosts
+    raw = lan_addr_raw.strip()
+    if raw == "private":
+        return [bind_address]
+    try:
+        ipaddress.ip_address(raw)
+    except ValueError:
+        return [raw]
+    if bind_address == "0.0.0.0":  # nosec B104  # sentinel compare
+        return lan_pairing_addresses(bind_address)
+    return [bind_address]
+
+
+def lan_tls_primary_host(
+    lan_addr_raw: str, bind_address: str, tls_host: str
+) -> str:
+    """Certificate CN / primary identity for ``mode=generate``."""
+    host_override = tls_host.strip()
+    if host_override:
+        return host_override
+    raw = lan_addr_raw.strip()
+    if raw == "private":
+        return bind_address
+    try:
+        ipaddress.ip_address(raw)
+    except ValueError:
+        return raw
+    if bind_address == "0.0.0.0":  # nosec B104  # sentinel compare
+        die(
+            "pairing.tls.mode=generate with "
+            "OPENCODE_SANDBOX_PAIRING_LAN_ADDR=0.0.0.0 requires "
+            f"{TLS_HOST_ENV}"
+        )
+    return bind_address
+
+
+def lan_tls_san_hosts(
+    lan_addr_raw: str, bind_address: str, tls_host: str
+) -> list[str]:
+    """SAN entries for a generated certificate (primary + wildcard IPs)."""
+    primary = lan_tls_primary_host(lan_addr_raw, bind_address, tls_host)
+    hosts = [primary]
+    if bind_address == "0.0.0.0":  # nosec B104  # sentinel compare
+        for address in lan_pairing_addresses(bind_address):
+            if address not in hosts:
+                hosts.append(address)
+    return hosts
+
+
+def require_openssl() -> str:
+    """Absolute openssl path; fail closed when it is not installed."""
+    path = shutil.which("openssl")
+    if not path:
+        die(
+            "pairing.tls.mode=generate requires openssl on PATH; install openssl "
+            "or supply pairing.tls.cert/key with mode=on"
+        )
+    return path
+
+
+def _run_openssl(openssl: str, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(  # nosec B603  # fixed argv, no shell
+            [openssl, *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        die(f"openssl invocation failed: {exc}")
+        raise AssertionError("unreachable")
+
+
+def _chmod_nofollow(path: Path, mode: int) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _san_tokens(hosts: Sequence[str]) -> set[tuple[str, str]]:
+    tokens: set[tuple[str, str]] = set()
+    for host in hosts:
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            tokens.add(("DNS", host.lower()))
+        else:
+            tokens.add(("IP", str(address)))
+    return tokens
+
+
+def _san_extension(san_hosts: Sequence[str]) -> str:
+    parts: list[str] = []
+    for host in san_hosts:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            parts.append(f"DNS:{host}")
+        else:
+            parts.append(f"IP:{host}")
+    return ",".join(parts)
+
+
+def _cert_expiry_yyyymmdd(openssl: str, cert_path: Path) -> str:
+    result = _run_openssl(
+        openssl, ["x509", "-in", str(cert_path), "-noout", "-enddate"]
+    )
+    if result.returncode != 0:
+        die(
+            "cannot read the generated certificate expiry: "
+            f"{result.stderr.strip() or 'openssl failed'}"
+        )
+    line = result.stdout.strip()
+    if not line.startswith("notAfter="):
+        die("cannot parse the generated certificate expiry date")
+    value = " ".join(line.split("=", 1)[1].split())
+    try:
+        month, day, clock, year, _zone = value.split()
+        months = {
+            "Jan": 1,
+            "Feb": 2,
+            "Mar": 3,
+            "Apr": 4,
+            "May": 5,
+            "Jun": 6,
+            "Jul": 7,
+            "Aug": 8,
+            "Sep": 9,
+            "Oct": 10,
+            "Nov": 11,
+            "Dec": 12,
+        }
+        hour, minute, second = (int(part) for part in clock.split(":"))
+        parsed = datetime.datetime(
+            int(year), months[month], int(day), hour, minute, second
+        )
+    except (ValueError, KeyError):
+        die(f"cannot parse the generated certificate expiry date: {value!r}")
+    return parsed.strftime("%Y%m%d")
+
+
+def _cert_common_name(openssl: str, cert_path: Path) -> str | None:
+    result = _run_openssl(
+        openssl,
+        ["x509", "-in", str(cert_path), "-noout", "-subject", "-nameopt", "RFC2253"],
+    )
+    if result.returncode != 0:
+        return None
+    text = result.stdout.strip().removeprefix("subject=")
+    for part in text.split(","):
+        if part.startswith("CN="):
+            return part[len("CN=") :]
+    return None
+
+
+def _cert_san_extension(openssl: str, cert_path: Path) -> set[tuple[str, str]] | None:
+    result = _run_openssl(
+        openssl,
+        ["x509", "-in", str(cert_path), "-noout", "-ext", "subjectAltName"],
+    )
+    if result.returncode != 0:
+        return None
+    lines = result.stdout.strip().splitlines()
+    if len(lines) > 1 and "Subject Alternative Name" in lines[0]:
+        body = ",".join(lines[1:])
+    else:
+        body = ",".join(lines)
+    tokens: set[tuple[str, str]] = set()
+    for part in body.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if item.startswith("DNS:"):
+            tokens.add(("DNS", item[len("DNS:") :].strip().lower()))
+        elif item.startswith("IP Address:"):
+            raw = item[len("IP Address:") :].strip()
+            try:
+                tokens.add(("IP", str(ipaddress.ip_address(raw))))
+            except ValueError:
+                return None
+        elif item.startswith("IP:"):
+            raw = item[len("IP:") :].strip()
+            try:
+                tokens.add(("IP", str(ipaddress.ip_address(raw))))
+            except ValueError:
+                return None
+        else:
+            return None
+    return tokens
+
+
+def _tls_pair_current(
+    openssl: str,
+    cert_path: Path,
+    key_path: Path,
+    primary: str,
+    san_hosts: Sequence[str],
+) -> bool:
+    for path in (cert_path, key_path):
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode):
+            return False
+    expiry = _run_openssl(
+        openssl, ["x509", "-in", str(cert_path), "-noout", "-checkend", "0"]
+    )
+    if expiry.returncode != 0:
+        return False
+    if _cert_common_name(openssl, cert_path) != primary:
+        return False
+    if _cert_san_extension(openssl, cert_path) != _san_tokens(san_hosts):
+        return False
+    cert_pub = _run_openssl(
+        openssl, ["x509", "-in", str(cert_path), "-noout", "-pubkey"]
+    )
+    key_pub = _run_openssl(
+        openssl, ["pkey", "-in", str(key_path), "-pubout"]
+    )
+    return (
+        cert_pub.returncode == 0
+        and key_pub.returncode == 0
+        and cert_pub.stdout.strip() == key_pub.stdout.strip()
+    )
+
+
+def _remove_generated_pair(cert_path: Path, key_path: Path) -> None:
+    for path in (cert_path, key_path):
+        try:
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+        except OSError:
+            pass
+
+
+def generate_tls_pair(
+    openssl: str,
+    tls_dir: Path,
+    lan_name: str,
+    primary: str,
+    san_hosts: Sequence[str],
+) -> tuple[Path, Path]:
+    """Generate a self-signed P-384 pair and atomically install it."""
+    ensure_private_dir(tls_dir)
+    temp_dir = Path(tempfile.mkdtemp(prefix=".tls-", dir=tls_dir))
+    try:
+        key_tmp = temp_dir / "key.pem"
+        cert_tmp = temp_dir / "cert.pem"
+        san = _san_extension(san_hosts)
+        result = _run_openssl(
+            openssl,
+            [
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:secp384r1",
+                "-nodes",
+                "-keyout",
+                str(key_tmp),
+                "-out",
+                str(cert_tmp),
+                "-days",
+                "365",
+                "-subj",
+                f"/CN={primary}",
+                "-addext",
+                f"subjectAltName={san}",
+            ],
+        )
+        if result.returncode != 0:
+            die(
+                "cannot generate the TLS certificate: "
+                f"{result.stderr.strip() or 'openssl failed'}"
+            )
+        _chmod_nofollow(key_tmp, 0o600)
+        _chmod_nofollow(cert_tmp, 0o600)
+        expiry = _cert_expiry_yyyymmdd(openssl, cert_tmp)
+        base = f"{lan_name}_{expiry}"
+        cert_path = tls_dir / f"{base}.crt"
+        key_path = tls_dir / f"{base}.key"
+        os.replace(key_tmp, key_path)
+        os.replace(cert_tmp, cert_path)
+        # Only remove prior generated pairs matching the pattern in tls_dir.
+        keep = {cert_path.name, key_path.name}
+        for entry in list(tls_dir.iterdir()):
+            if entry.name in keep:
+                continue
+            if fnmatch.fnmatch(entry.name, f"{lan_name}_*.crt") or fnmatch.fnmatch(
+                entry.name, f"{lan_name}_*.key"
+            ):
+                base = entry.name[:-4]
+                _remove_generated_pair(
+                    tls_dir / f"{base}.crt", tls_dir / f"{base}.key"
+                )
+        return cert_path, key_path
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def select_or_generate_tls_pair(
+    openssl: str,
+    tls_dir: Path,
+    lan_name: str,
+    primary: str,
+    san_hosts: Sequence[str],
+) -> tuple[Path, Path]:
+    """Reuse a valid generated pair or replace it with a fresh one."""
+    ensure_private_dir(tls_dir)
+    try:
+        entries = sorted(tls_dir.iterdir(), key=lambda item: item.name)
+    except OSError as exc:
+        die(f"cannot read TLS directory {tls_dir}: {exc}")
+    selected: tuple[Path, Path] | None = None
+    candidates: list[Path] = []
+    for entry in entries:
+        if fnmatch.fnmatch(entry.name, f"{lan_name}_*.crt"):
+            candidates.append(entry)
+    for cert_path in candidates:
+        if cert_path.is_symlink() or not cert_path.is_file():
+            _remove_generated_pair(cert_path, tls_dir / f"{cert_path.stem}.key")
+            continue
+        key_path = tls_dir / f"{cert_path.stem}.key"
+        if selected is None and _tls_pair_current(
+            openssl, cert_path, key_path, primary, san_hosts
+        ):
+            selected = (cert_path, key_path)
+        else:
+            _remove_generated_pair(cert_path, key_path)
+    if selected is not None:
+        # Drop orphan generated keys and extra pairs for this lan_addr.
+        for entry in entries:
+            if entry in selected:
+                continue
+            if fnmatch.fnmatch(entry.name, f"{lan_name}_*.key") or fnmatch.fnmatch(
+                entry.name, f"{lan_name}_*.crt"
+            ):
+                _remove_generated_pair(
+                    tls_dir / (entry.stem + ".crt"),
+                    tls_dir / (entry.stem + ".key"),
+                )
+        return selected
+    for entry in list(tls_dir.iterdir()):
+        if fnmatch.fnmatch(entry.name, f"{lan_name}_*.crt") or fnmatch.fnmatch(
+            entry.name, f"{lan_name}_*.key"
+        ):
+            _remove_generated_pair(
+                tls_dir / (entry.stem + ".crt"), tls_dir / (entry.stem + ".key")
+            )
+    return generate_tls_pair(openssl, tls_dir, lan_name, primary, san_hosts)
+
+
+def build_tls_context(cert_path: Path, key_path: Path) -> ssl.SSLContext:
+    """Load cert/fullchain and key into a server-side SSLContext."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        context.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    except (OSError, ssl.SSLError, ValueError) as exc:
+        die(f"cannot load TLS certificate/key ({cert_path}, {key_path}): {exc}")
+    return context
+
+
+def prepare_lan_tls(
+    *,
+    mode: str,
+    lan_addr_raw: str,
+    bind_address: str,
+    tls_host_raw: str,
+    cert_raw: str,
+    key_raw: str,
+    project_dir: Path,
+    identity_scope: str,
+    project_key: str,
+) -> tuple[ssl.SSLContext | None, list[str], Path | None]:
+    """Resolve advertised hosts and build the LAN relay TLS context.
+
+    Returns ``(ssl_context, advertised_hosts, generated_tls_dir)``. TLS is
+    only active for ``pairing.mode=lan``; the caller invokes this only then.
+    """
+    tls_host = tls_host_raw.strip()
+    tls_active = mode != "off"
+    if tls_active and tls_host and not valid_tls_host(tls_host):
+        die(
+            f"invalid {TLS_HOST_ENV}: {tls_host_raw!r} "
+            "(expected an IP address or DNS hostname)"
+        )
+    advertised = lan_advertised_hosts(
+        lan_addr_raw, bind_address, tls_active, tls_host
+    )
+    if mode == "off":
+        return None, advertised, None
+    if mode == "on":
+        cert_text = cert_raw.strip()
+        key_text = key_raw.strip()
+        if not cert_text or not key_text:
+            die(
+                "pairing.tls.mode=on requires "
+                f"{TLS_CERT_ENV} and {TLS_KEY_ENV}"
+            )
+        cert_path = resolve_tls_path(cert_text, project_dir)
+        key_path = resolve_tls_path(key_text, project_dir)
+        return build_tls_context(cert_path, key_path), advertised, None
+    if bind_address == "0.0.0.0" and not tls_host:  # nosec B104
+        die(
+            "pairing.tls.mode=generate with "
+            "OPENCODE_SANDBOX_PAIRING_LAN_ADDR=0.0.0.0 requires "
+            f"{TLS_HOST_ENV}"
+        )
+    primary = lan_tls_primary_host(lan_addr_raw, bind_address, tls_host)
+    if not valid_tls_host(primary):
+        die(
+            f"invalid pairing.tls host identity: {primary!r} "
+            "(expected an IP address or DNS hostname)"
+        )
+    san_hosts = lan_tls_san_hosts(lan_addr_raw, bind_address, tls_host)
+    openssl = require_openssl()
+    tls_dir = tls_dir_path(identity_scope, project_key)
+    try:
+        if identity_scope == "shared":
+            ensure_private_dir(SANDBOX_ROOT)
+        else:
+            ensure_private_dir(SANDBOX_ROOT / PROJECTS_DIR_NAME)
+            ensure_private_dir(SANDBOX_ROOT / PROJECTS_DIR_NAME / project_key)
+        ensure_private_dir(tls_dir)
+    except OSError as exc:
+        die(f"cannot prepare TLS directory {tls_dir}: {exc}")
+    cert_path, key_path = select_or_generate_tls_pair(
+        openssl, tls_dir, lan_addr_raw.strip(), primary, san_hosts
+    )
+    return build_tls_context(cert_path, key_path), advertised, tls_dir
 
 
 def valid_route_label(value: str) -> bool:
@@ -2440,7 +2985,8 @@ class LanRelay:
     pasta publishes it on host ``127.0.0.1:<publish_port>``. This relay is what LAN
     clients connect to, and it only ever forwards to that fixed upstream, so it
     is not an open proxy. It does not authenticate: the sandbox server's Basic
-    password is the only access control, and LAN traffic is plain HTTP.
+    password is the only access control. With an optional ``ssl_context`` the
+    relay terminates TLS (plain HTTP otherwise).
     """
 
     def __init__(
@@ -2449,11 +2995,14 @@ class LanRelay:
         port: int,
         upstream_port: int,
         log_path: Path,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.upstream_port = upstream_port
         self.log_path = log_path
+        self.ssl_context = ssl_context
         self._thread = threading.Thread(target=self._run, name="lan-relay", daemon=True)
         self._ready = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -2496,8 +3045,23 @@ class LanRelay:
                 except OSError:
                     pass
 
+    def _handle_loop_exception(
+        self, _loop: asyncio.AbstractEventLoop, context: dict[str, object]
+    ) -> None:
+        exc = context.get("exception")
+        message = context.get("message") or "connection error"
+        if isinstance(exc, BaseException):
+            self._log(f"ERROR {message} {type(exc).__name__}: {exc}")
+        else:
+            self._log(f"ERROR {message}")
+
     async def _serve(self) -> None:
         self._loop = asyncio.get_running_loop()
+        self._loop.set_exception_handler(self._handle_loop_exception)
+        if self.ssl_context is not None:
+            # asyncio only reports failed incoming TLS handshakes through the
+            # loop exception handler in debug mode.
+            self._loop.set_debug(True)
         self._stop_event = asyncio.Event()
         try:
             fd = os.open(
@@ -2508,7 +3072,12 @@ class LanRelay:
             self._log_handle = os.fdopen(fd, "a", encoding="utf-8")
         except OSError:
             self._log_handle = None
-        server = await asyncio.start_server(self._handle, self.host, self.port)
+        server = await asyncio.start_server(
+            self._handle,
+            self.host,
+            self.port,
+            ssl=self.ssl_context,
+        )
         sockets = server.sockets or ()
         if sockets:
             self.port = sockets[0].getsockname()[1]
@@ -3304,7 +3873,7 @@ def main() -> int:
     reject_legacy_env()
     apply_sandbox_config(project_dir)
     project_key = project_key_from_env(project_dir)
-    sandbox_state_dir = SANDBOX_ROOT / project_key
+    sandbox_state_dir = SANDBOX_ROOT / PROJECTS_DIR_NAME / project_key
     # Per-run file: concurrent launches for the same project must not rewrite
     # each other's port.
     sandbox_service_config = sandbox_state_dir / f"service-config-{os.getpid()}.json"
@@ -3321,6 +3890,7 @@ def main() -> int:
     if net_mode == "proxy" and not allow_hosts:
         die("OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS must not be empty in proxy mode")
     pairing_mode = selected_pairing_mode()
+    tls_mode = selected_tls_mode()
     remote_pair = pairing_mode == "remote"
     lan_enabled = pairing_mode == "lan"
     if remote_pair and net_mode == "proxy":
@@ -3348,10 +3918,11 @@ def main() -> int:
         else []
     )
     lan_address: str | None = None
+    lan_addr_raw = os.environ.get(
+        "OPENCODE_SANDBOX_PAIRING_LAN_ADDR", DEFAULT_LAN_ADDR
+    )
     if lan_enabled:
-        lan_address = resolve_lan_address(
-            os.environ.get("OPENCODE_SANDBOX_PAIRING_LAN_ADDR", DEFAULT_LAN_ADDR)
-        )
+        lan_address = resolve_lan_address(lan_addr_raw)
     if remote_pair:
         if net_mode == "proxy":
             reach = (
@@ -3419,7 +3990,11 @@ def main() -> int:
         CACHE_DIR,
     ):
         directory.mkdir(parents=True, exist_ok=True)
-    for private_dir in (SANDBOX_ROOT, sandbox_state_dir):
+    for private_dir in (
+        SANDBOX_ROOT,
+        SANDBOX_ROOT / PROJECTS_DIR_NAME,
+        sandbox_state_dir,
+    ):
         try:
             ensure_private_dir(private_dir)
         except OSError as exc:
@@ -3465,6 +4040,25 @@ def main() -> int:
                 ensure_private_dir(identity_dir / OPENTUNNEL_DIR_NAME)
             except OSError as exc:
                 die(f"cannot prepare the OpenTunnel identity dir: {exc}")
+
+    # LAN relay TLS (pairing.tls): only active with pairing.mode=lan. The
+    # certificate/key are host-only and never bound into the sandbox.
+    lan_ssl_context: ssl.SSLContext | None = None
+    lan_hosts: list[str] = []
+    if lan_enabled:
+        if lan_address is None:
+            die("internal error: LAN relay needs an address")
+        lan_ssl_context, lan_hosts, _lan_tls_dir = prepare_lan_tls(
+            mode=tls_mode,
+            lan_addr_raw=lan_addr_raw,
+            bind_address=lan_address,
+            tls_host_raw=os.environ.get(TLS_HOST_ENV, ""),
+            cert_raw=os.environ.get(TLS_CERT_ENV, ""),
+            key_raw=os.environ.get(TLS_KEY_ENV, ""),
+            project_dir=project_dir,
+            identity_scope=identity_scope,
+            project_key=project_key,
+        )
 
     opencode_bin = shutil.which("opencode")
     if not opencode_bin:
@@ -3610,6 +4204,10 @@ def main() -> int:
             str(identity_dir / OPENTUNNEL_DIR_NAME),
             str(HOME / OPENTUNNEL_HOME_SUFFIX),
         ]
+    # Project-scoped generated TLS lives under the bound state directory; mask
+    # it with an empty tmpfs so the private key never enters the sandbox.
+    if lan_enabled and tls_mode != "off" and identity_scope != "shared":
+        extra_binds += ["--tmpfs", str(STATE_DIR / TLS_DIR_NAME)]
 
     service_mountpoint = CONFIG_DIR / "service.json"
     created_mountpoint = False
@@ -3779,7 +4377,11 @@ def main() -> int:
                 lan_log_path = proxy_dir / f"{project_key}.lan.log"
                 rotate_proxy_log(lan_log_path)
                 lan_relay = LanRelay(
-                    lan_address, sandbox_port, publish_port, lan_log_path
+                    lan_address,
+                    sandbox_port,
+                    publish_port,
+                    lan_log_path,
+                    ssl_context=lan_ssl_context,
                 )
                 try:
                     lan_relay.start()
@@ -3789,7 +4391,12 @@ def main() -> int:
                         f"is in use; stop the other process or change/remove "
                         f"port in the config ({exc})"
                     )
-                print_lan_pairing(lan_address, sandbox_port, lan_cors)
+                print_lan_pairing(
+                    lan_hosts,
+                    sandbox_port,
+                    lan_cors,
+                    tls=lan_ssl_context is not None,
+                )
             # slirp4netns reaches the host loopback at 10.0.2.2; pasta
             # forwards it 1:1 to the sandbox's own 127.0.0.1.
             proxy_host = (

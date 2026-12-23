@@ -12,7 +12,7 @@ Never run `git commit` or `git push`. The user owns all committing and pushing;
 leave the changes in the working tree.
 
 ## Layout
-- `opencode-sandbox` — the whole launcher (~3850 lines, executable, extensions-less module).
+- `opencode-sandbox` — the whole launcher (~4700 lines, executable, extensions-less module).
 - `opencode-sandbox-sample.yaml` — full example config; keep in sync when supported parameters change (pinned by a test).
 - `tests/test_opencode_sandbox.py` — the only test file (`unittest`).
 - `requirements-dev.txt` — pip-installable tools used by the OpenCode reviewer agents (`ruff`, `mypy`, `bandit`, `pip-audit`, `semgrep`); install into `.venv`.
@@ -22,7 +22,7 @@ No CI, Makefile, or packaging files. Keep it that way unless asked; keep `README
 
 ## Tests
 Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
-`README.md` → Testing. Baseline: 340 tests, 23 E2E skipped (24 when run as root), ~20s. Keep green.
+`README.md` → Testing. Baseline: 376 tests, 23 E2E skipped (24 when run as root), ~26s. Keep green.
 If a repo-local `.venv/` exists (see `README.md` → Testing), use it as the Python environment (`.venv/bin/python`, or activate it) instead of the system `python3`.
 
 ## Architecture map (by region, line refs drift; re-grep names)
@@ -30,11 +30,13 @@ If a repo-local `.venv/` exists (see `README.md` → Testing), use it as the Pyt
 - Seccomp: `BpfAssembler`, `build_seccomp_filter`, `open_seccomp_filter` — hand-built BPF filter written to a fd passed to `bwrap --seccomp`; also denies `ioctl(TIOCSTI)` (guards the `runtime.tty` key). `--new-session` is gated on `OPENCODE_SANDBOX_RUNTIME_TTY` (`isolated` default, `shared` omits it).
 - Allowlist matching: `split_patterns`, `matches_host`, `is_public_ip` (blocks `BLOCKED_NETWORKS` even on allowlisted hosts).
 - `SandboxProxy` — asyncio HTTPS/`CONNECT` proxy on host loopback, single unauthenticated listener, allowlist + `MAX_TUNNELS` + `TUNNEL_IDLE_TIMEOUT` (0 disables). Runs in a daemon thread; `start()`/`stop()`.
-- Pairing: `selected_pairing_mode` (`off|remote|lan`); pairing itself is performed inside the sandboxed opencode TUI via `/terminal` (`opencode pair --remote` or `opencode pair --url http://<lan_addr>:<port>`). No host-side pairing links, QR codes or pairing state files exist.
+- Pairing: `selected_pairing_mode` (`off|remote|lan`), `selected_tls_mode` (`off|generate|on`); pairing itself is performed inside the sandboxed opencode TUI via `/terminal` (`opencode pair --remote` or `opencode pair --url http(s)://<lan_addr>:<port>`). No host-side pairing links, QR codes or pairing state files exist.
 - Network backends: `select_net_backend` (default `pasta`; `slirp4netns` explicit opt-in; no `auto`), `build_pasta_command`, `build_slirp_command`, `run_bwrap_proxy`, `_start_pasta`, `_start_slirp`, plus slirp nft egress filter (`build_slirp_egress_rules`, `install_slirp_egress_filter`). Pasta `-t 127.0.0.1/<publish>:<sandbox>` (`--host-lo-to-ns-lo`) is used for the LAN relay only.
-- Config/remote-pair machinery: `prepare_writable_config_dir`, `setup_remote_pair_config`, `copy_config_tree`, `write_sandbox_service_config`, `write_sdk_shim`; YAML config: `parse_sandbox_yaml`, `read_sandbox_config_file`, `load_sandbox_config`, `load_sandbox_config_parts`, `apply_sandbox_config` (grouped one level under `CONFIG_GROUPS`/`CONFIG_KEY_ENV`: network/pairing/project/runtime, flat `group.leaf` keys map 1:1 to `OPENCODE_SANDBOX_<GROUP>_<LEAF>`; both files accept all keys; the project file is bound read-only into the sandbox).
+- Config/remote-pair machinery: `prepare_writable_config_dir`, `setup_remote_pair_config`, `copy_config_tree`, `write_sandbox_service_config`, `write_sdk_shim`; YAML config: `parse_sandbox_yaml`, `read_sandbox_config_file`, `load_sandbox_config`, `load_sandbox_config_parts`, `apply_sandbox_config` (grouped under `CONFIG_GROUPS`/`CONFIG_KEY_ENV`: network/pairing/pairing.tls/project/runtime, flat `group.leaf` keys map 1:1 to `OPENCODE_SANDBOX_<GROUP>_<LEAF>`; nested `pairing.tls` is the only deeper mapping (`CONFIG_NESTED_GROUPS`); both files accept all keys; the project file is bound read-only into the sandbox).
 - Persistent identity (default-deny: only when `pairing.mode` is `remote` or `lan`): `selected_identity_scope`, `identity_dir_path`, `acquire_identity_lock`, `load_identity_state`/`write_identity_state`, `reset_identity`, `derive_tunnel_hostname`, `valid_route_label`/`new_remote_route_label` (stable `remote.route` label), `extract_remote_identity`, `claim_config_port`. Store is `SANDBOX_ROOT/identity/` with a `project-<key>/` or `shared/` child; only `opentunnel/` is bound into the sandbox.
-- LAN surface: `parse_lan_cors`, `discover_lan_ip`/`resolve_lan_address` (IPv4 literal, `private`, or DNS hostname; bindability probe), `LanRelay` (host LAN address -> pasta-published `127.0.0.1:<publish>`), `print_lan_pairing`; `build_pasta_command` adds `-t 127.0.0.1/<publish>:<sandbox_port>` + `--host-lo-to-ns-lo` for the LAN relay, keeping `--splice-only`.
+- LAN surface: `parse_lan_cors`, `discover_lan_ip`/`resolve_lan_address` (IPv4 literal, `private`, or DNS hostname; bindability probe), `LanRelay` (host LAN address -> pasta-published `127.0.0.1:<publish>`, optional `ssl_context` TLS termination), `print_lan_pairing`; `build_pasta_command` adds `-t 127.0.0.1/<publish>:<sandbox_port>` + `--host-lo-to-ns-lo` for the LAN relay, keeping `--splice-only`.
+- LAN TLS (only with `pairing.mode=lan`): `valid_tls_host`, `tls_dir_path` (`projects/<key>/tls/` for project/off, `SANDBOX_ROOT/tls/` for shared), `resolve_tls_path`, `lan_advertised_hosts`/`lan_tls_primary_host`/`lan_tls_san_hosts`, `require_openssl`, `select_or_generate_tls_pair` (EC P-384, CN/SAN, `-days 365`, UTC `YYYYMMDD` filenames, reuse/regenerate/remove matching pairs, atomic temp+rename), `build_tls_context`, `prepare_lan_tls`. Project/off-scope generated TLS dir is masked in the sandbox with `--tmpfs STATE_DIR/tls`; shared-scope dir is not bound. `LanRelay` passes the SSL context to `asyncio.start_server` (loop debug mode + exception handler log TLS handshake failures without crashing).
+- State layout: project state is `SANDBOX_ROOT/projects/<project.key>/` (`PROJECTS_DIR_NAME`); reserved top-level names are `identity`, `pair`, `proxy`, `projects`, `tls`. Old flat `SANDBOX_ROOT/<key>` dirs are ignored and untouched; sweeps/binds operate under `projects/`.
 - Process/status helpers: `run_bwrap`, `wait_bwrap_supervised`, `read_status_line`, `terminate_process`, `log_tail`.
 - Cleanup: `sweep_stale_files`, `sweep_stale_dirs`, `rotate_proxy_log`, `pid_is_alive`, `trailing_pid`.
 - `main()` — assembles the bwrap argv (binds, clearenv, net args, seccomp, status fd), starts the proxy (and LAN relay), dispatches to `run_bwrap` (offline/host) or `run_bwrap_proxy` (proxy). Everything host-side lives in `finally`; the identity lock is released last.
