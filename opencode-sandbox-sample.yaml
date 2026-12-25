@@ -15,11 +15,13 @@
 #   Default  - value used when neither config file sets the key
 #   Env      - OPENCODE_SANDBOX_* environment variable that overrides it
 #
-# Both files accept every key. The project-local file is untrusted repository
-# content: it is bind-mounted read-only into the sandbox (an empty read-only
-# placeholder is mounted when it is absent), so the sandboxed workload can
-# neither modify nor create it. Any write-back (the persistent port) happens
-# host-side before the sandbox starts.
+# Both files accept every key except runtime.readonly_paths and
+# runtime.readonly_paths_ignore_missing, which are user-config/env only (the
+# project-local file cannot set them). The project-local file is untrusted
+# repository content: it is bind-mounted read-only into the sandbox (an empty
+# read-only placeholder is mounted when it is absent), so the sandboxed
+# workload can neither modify nor create it. Any write-back (the persistent
+# port) happens host-side before the sandbox starts.
 #
 # Real OPENCODE_SANDBOX_* environment variables always override the value from
 # both files (including overriding it with an empty string). Settings are
@@ -256,3 +258,27 @@ runtime:
   extra_env:
     - EDITOR
     - PAGER
+
+  # Additional existing host paths bind-mounted read-only into the sandbox at
+  # the same canonical absolute path (bwrap --ro-bind, never --ro-bind-try).
+  # User-config/env only: setting this in ./opencode-sandbox.yaml is fatal.
+  #   Values:  list of non-empty paths (no ':' inside list entries), or one
+  #            colon-separated string. `~`/`~/...` expands from HOME (`~user`
+  #            is rejected); redundant leading `//` collapses to `/` before
+  #            and after resolution; NUL bytes are rejected; relative paths
+  #            resolve from the project directory; symlinks resolve strictly.
+  #            `/`, duplicates, virtual filesystems (/proc, /dev, /sys), paths
+  #            equal to or ancestors of launcher-managed destinations, and
+  #            paths overlapping ~/.local/state/opencode-sandbox are fatal.
+  #            Missing paths are fatal unless readonly_paths_ignore_missing is
+  #            true.
+  #   Default: [] (no extra mounts)
+  #   Env:     OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS (colon-separated)
+  readonly_paths: []
+
+  # Opt into warning and skipping missing readonly paths.
+  #   Values:  true | false (env: 1 | 0; any other value is fatal)
+  #   Default: false (missing paths fail startup; structural violations and
+  #            non-missing stat errors always remain fatal)
+  #   Env:     OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS_IGNORE_MISSING
+  readonly_paths_ignore_missing: false

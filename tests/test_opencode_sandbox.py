@@ -2283,6 +2283,8 @@ class SandboxConfigTest(unittest.TestCase):
         self.assertEqual(values["pairing.tls.host"], "")
         self.assertEqual(values["pairing.tls.cert"], "")
         self.assertEqual(values["pairing.tls.key"], "")
+        self.assertEqual(values["runtime.readonly_paths"], "")
+        self.assertEqual(values["runtime.readonly_paths_ignore_missing"], "0")
         self.assertEqual(
             sandbox.split_patterns(values["network.allow_hosts"]),
             sandbox.split_patterns(sandbox.DEFAULT_ALLOW_HOSTS),
@@ -2539,6 +2541,120 @@ class SandboxConfigTest(unittest.TestCase):
         }
         self.assertEqual(leaves, set(sandbox.CONFIG_KEY_ENV))
 
+    def test_readonly_paths_config_forms(self) -> None:
+        cases = {
+            "runtime:\n  readonly_paths: []\n": "",
+            'runtime:\n  readonly_paths: ""\n': "",
+            "runtime:\n  readonly_paths:\n": "",
+            "runtime:\n  readonly_paths: /opt/toolchain\n": "/opt/toolchain",
+            "runtime:\n  readonly_paths: /opt/a:/opt/b\n": "/opt/a:/opt/b",
+            "runtime:\n  readonly_paths:\n    - /opt/my tools\n"
+            "    - /opt/other\n": "/opt/my tools:/opt/other",
+            "runtime:\n  readonly_paths: [/opt/a, '/opt/my tools']\n":
+                "/opt/a:/opt/my tools",
+            "runtime:\n  readonly_paths_ignore_missing: true\n": "1",
+            "runtime:\n  readonly_paths_ignore_missing: false\n": "0",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "opencode-sandbox.yaml"
+                    self.write_file(path, text)
+                    values = sandbox.read_sandbox_config_file(path)
+                    key = (
+                        "runtime.readonly_paths_ignore_missing"
+                        if "readonly_paths_ignore_missing" in text
+                        else "runtime.readonly_paths"
+                    )
+                    self.assertEqual(values, {key: expected})
+
+    def test_readonly_paths_invalid_config_values_are_fatal(self) -> None:
+        cases = {
+            "runtime:\n  readonly_paths: /a:\n":
+                "invalid value for 'runtime.readonly_paths'",
+            "runtime:\n  readonly_paths: ':a'\n":
+                "invalid value for 'runtime.readonly_paths'",
+            "runtime:\n  readonly_paths:\n    - ''\n":
+                "invalid value for 'runtime.readonly_paths'",
+            "runtime:\n  readonly_paths:\n    - /a:b\n":
+                "invalid value for 'runtime.readonly_paths'",
+            "runtime:\n  readonly_paths: /a\x00b\n":
+                "invalid value for 'runtime.readonly_paths'",
+            "runtime:\n  readonly_paths:\n    - /a\x00b\n":
+                "invalid value for 'runtime.readonly_paths'",
+            "runtime:\n  readonly_paths: [1]\n":
+                "invalid value for 'runtime.readonly_paths'",
+            "runtime:\n  readonly_paths: 5\n":
+                "invalid value for 'runtime.readonly_paths'",
+            "runtime:\n  readonly_paths_ignore_missing: 1\n":
+                "invalid value for 'runtime.readonly_paths_ignore_missing'",
+            "runtime:\n  readonly_paths_ignore_missing: yes\n":
+                "invalid value for 'runtime.readonly_paths_ignore_missing'",
+        }
+        for text, needle in cases.items():
+            with self.subTest(text=text):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "opencode-sandbox.yaml"
+                    self.write_file(path, text)
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.read_sandbox_config_file(path)
+                    self.assertIn(needle, stderr.getvalue())
+
+    def test_readonly_paths_are_user_config_env_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            project = root / "project"
+            project.mkdir()
+            user_file = (
+                home / ".config/opencode-sandbox/opencode-sandbox.yaml"
+            )
+            self.write_file(
+                user_file,
+                "runtime:\n"
+                "  readonly_paths: [/opt/toolchain]\n"
+                "  readonly_paths_ignore_missing: true\n",
+            )
+            self.assertEqual(
+                sandbox.load_sandbox_config(project, home),
+                {
+                    "runtime.readonly_paths": "/opt/toolchain",
+                    "runtime.readonly_paths_ignore_missing": "1",
+                },
+            )
+            for text, key in (
+                ("runtime:\n  readonly_paths: [/opt/toolchain]\n",
+                 "runtime.readonly_paths"),
+                ("runtime:\n  readonly_paths: []\n",
+                 "runtime.readonly_paths"),
+                ("runtime:\n  readonly_paths: ''\n",
+                 "runtime.readonly_paths"),
+                ("runtime:\n  readonly_paths:\n",
+                 "runtime.readonly_paths"),
+                ("runtime:\n  readonly_paths_ignore_missing: true\n",
+                 "runtime.readonly_paths_ignore_missing"),
+                ("runtime:\n  readonly_paths_ignore_missing: false\n",
+                 "runtime.readonly_paths_ignore_missing"),
+                ("runtime:\n  readonly_paths_ignore_missing:\n",
+                 "runtime.readonly_paths_ignore_missing"),
+            ):
+                with self.subTest(text=text):
+                    self.write_file(project / "opencode-sandbox.yaml", text)
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.load_sandbox_config(project, home)
+                    self.assertIn(key, stderr.getvalue())
+                    self.assertIn("user-config/env only", stderr.getvalue())
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.load_sandbox_config_parts(project, home)
+                    self.assertIn(key, stderr.getvalue())
+                    self.assertIn("user-config/env only", stderr.getvalue())
+
     def test_legacy_env_names_are_rejected(self) -> None:
         for legacy, replacement in sandbox.LEGACY_ENV_RENAMES:
             with self.subTest(legacy=legacy):
@@ -2585,6 +2701,229 @@ class _RecordingWriter:
 class _StalledWriter(_RecordingWriter):
     async def drain(self) -> None:
         await asyncio.sleep(3600)
+
+
+class ReadonlyPathsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.project = self.root / "project"
+        self.data = self.root / "data"
+        for directory in (self.home, self.project, self.data):
+            directory.mkdir(parents=True)
+        self.sandbox_root = (
+            self.home / ".local/state/opencode-sandbox"
+        )
+        self.sandbox_root.mkdir(parents=True)
+        patcher = mock.patch.multiple(
+            sandbox,
+            HOME=self.home,
+            CONFIG_DIR=self.home / ".config/opencode",
+            SHARE_DIR=self.home / ".local/share/opencode",
+            STATE_DIR=self.home / ".local/state/opencode",
+            CACHE_DIR=self.home / ".cache/opencode",
+            SANDBOX_ROOT=self.sandbox_root,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def resolve(
+        self, raw: str, *, ignore_missing: bool = False
+    ) -> list[Path]:
+        return sandbox.resolve_readonly_paths(
+            raw,
+            project_dir=self.project,
+            ignore_missing=ignore_missing,
+        )
+
+    def assert_fatal(self, raw: str, needle: str, *, ignore_missing: bool) -> None:
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                self.resolve(raw, ignore_missing=ignore_missing)
+        self.assertIn(needle, stderr.getvalue())
+
+    def test_split_and_boolean_env_values(self) -> None:
+        self.assertEqual(sandbox.split_readonly_paths(""), [])
+        self.assertEqual(sandbox.split_readonly_paths("/a:/b"), ["/a", "/b"])
+        self.assertEqual(
+            sandbox.split_readonly_paths("/my tools:/other"),
+            ["/my tools", "/other"],
+        )
+        for raw in (":", ":/a", "/a:", "/a::/b"):
+            with self.subTest(raw=raw):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit):
+                        sandbox.split_readonly_paths(raw)
+                self.assertIn("empty entry", stderr.getvalue())
+                self.assertIn(raw, stderr.getvalue())
+        with mock.patch.dict(sandbox.os.environ, {}, clear=True):
+            self.assertFalse(sandbox.selected_readonly_paths_ignore_missing())
+        for raw, expected in (("1", True), ("0", False)):
+            with self.subTest(raw=raw):
+                with mock.patch.dict(
+                    sandbox.os.environ,
+                    {"OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS_IGNORE_MISSING": raw},
+                    clear=True,
+                ):
+                    self.assertIs(
+                        sandbox.selected_readonly_paths_ignore_missing(), expected
+                    )
+        for raw in ("", "true", "yes", "2"):
+            with self.subTest(raw=raw):
+                with mock.patch.dict(
+                    sandbox.os.environ,
+                    {"OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS_IGNORE_MISSING": raw},
+                    clear=True,
+                ):
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit):
+                            sandbox.selected_readonly_paths_ignore_missing()
+                    self.assertIn("expected 1 or 0", stderr.getvalue())
+
+    def test_paths_resolution_and_ordering(self) -> None:
+        spaced = self.home / "reference data"
+        spaced.mkdir()
+        relative = self.project / "relative dir"
+        relative.mkdir()
+        nested = self.data / "sub"
+        nested.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(nested)
+        another = self.root / "another"
+        another.mkdir()
+        paths = self.resolve(
+            f"~/reference data:relative dir:{alias}:{another}",
+        )
+        self.assertEqual(
+            paths,
+            sorted(
+                [
+                    spaced.resolve(),
+                    relative.resolve(),
+                    nested.resolve(),
+                    another.resolve(),
+                ],
+                key=lambda path: (len(path.parts), str(path)),
+            ),
+        )
+        self.assertIn(nested.resolve(), paths)
+        self.assertNotIn(alias, paths)
+
+    def test_tilde_variants_and_nul_are_handled(self) -> None:
+        target = self.home / "x"
+        target.mkdir()
+        self.assertEqual(self.resolve("~//x"), [target.resolve()])
+        self.assert_fatal("~/", "managed sandbox destination", ignore_missing=True)
+        for raw in ("~other/x", "~other"):
+            with self.subTest(raw=raw):
+                self.assert_fatal(raw, "must use '~'", ignore_missing=True)
+        self.assert_fatal(f"{self.data}\x00bad", "NUL byte", ignore_missing=True)
+
+    def test_missing_path_fatal_or_skipped_with_warning(self) -> None:
+        missing = self.root / "missing"
+        self.assert_fatal(str(missing), "does not exist", ignore_missing=False)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            paths = self.resolve(str(missing), ignore_missing=True)
+        self.assertEqual(paths, [])
+        self.assertIn("warning:", stderr.getvalue())
+        self.assertIn(str(missing), stderr.getvalue())
+
+    def test_dangling_symlink_counts_as_missing(self) -> None:
+        dangling = self.root / "dangling"
+        dangling.symlink_to(self.root / "no-target")
+        self.assert_fatal(str(dangling), "does not exist", ignore_missing=False)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            paths = self.resolve(str(dangling), ignore_missing=True)
+        self.assertEqual(paths, [])
+        self.assertIn("warning:", stderr.getvalue())
+
+    def test_structural_violations_are_fatal_even_when_ignoring_missing(self) -> None:
+        file_in_root = self.data / "file"
+        file_in_root.write_text("x", encoding="utf-8")
+        link_to_data = self.root / "link-to-data"
+        link_to_data.symlink_to(self.data)
+        sandbox_secret = self.sandbox_root / "secret"
+        sandbox_secret.write_text("secret", encoding="utf-8")
+        link_to_sandbox = self.root / "link-to-sandbox"
+        link_to_sandbox.symlink_to(sandbox_secret)
+        double_link_to_sandbox = self.root / "double-link-to-sandbox"
+        double_link_to_sandbox.symlink_to(
+            "//" + str(sandbox_secret).lstrip("/")
+        )
+        root_link = self.root / "root-link"
+        root_link.symlink_to("//")
+        home_double = "//" + str(self.home).lstrip("/")
+        sandbox_double = "//" + str(self.sandbox_root).lstrip("/")
+        cases = [
+            ("/", "/"),
+            ("//", "/"),
+            ("///", "/"),
+            ("//usr", "managed sandbox destination"),
+            (home_double, "managed sandbox destination"),
+            (sandbox_double, "sandbox state root"),
+            (f"{self.data}:{self.data}", "duplicate"),
+            (f"{self.data}:{link_to_data}", "duplicate"),
+            (str(self.home), "managed sandbox destination"),
+            (str(self.root), "managed sandbox destination"),
+            ("/usr", "managed sandbox destination"),
+            ("/run/systemd/resolve", "managed sandbox destination"),
+            (str(self.home / ".local/share/opentunnel"),
+             "managed sandbox destination"),
+            (str(self.home / ".config/opencode/auth.json"),
+             "managed sandbox destination"),
+            ("/proc", "virtual filesystem"),
+            ("/dev/null", "virtual filesystem"),
+            ("/sys", "virtual filesystem"),
+            (str(self.sandbox_root), "sandbox state root"),
+            (str(sandbox_secret), "sandbox state root"),
+            (str(link_to_sandbox), "sandbox state root"),
+            (str(double_link_to_sandbox), "sandbox state root"),
+            (str(root_link), "must not resolve to /"),
+        ]
+        for raw, needle in cases:
+            for ignore_missing in (False, True):
+                with self.subTest(raw=raw, ignore_missing=ignore_missing):
+                    self.assert_fatal(raw, needle, ignore_missing=ignore_missing)
+
+    def test_non_missing_resolution_error_is_fatal_even_when_ignoring(self) -> None:
+        loop_a = self.root / "loop-a"
+        loop_b = self.root / "loop-b"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+        self.assert_fatal(str(loop_a), "cannot resolve", ignore_missing=True)
+
+    def test_runtime_managed_destinations_are_rejected(self) -> None:
+        sdkman = self.root / "sdkman"
+        (sdkman / "var").mkdir(parents=True)
+        with mock.patch.dict(
+            sandbox.os.environ, {"SDKMAN_DIR": str(sdkman)}, clear=False
+        ):
+            self.assert_fatal(
+                str(sdkman), "managed sandbox destination", ignore_missing=True
+            )
+            self.assert_fatal(
+                str(sdkman / "var"),
+                "managed sandbox destination",
+                ignore_missing=True,
+            )
+        bin_dir = self.root / "tools"
+        bin_dir.mkdir()
+        opencode = bin_dir / "opencode"
+        opencode.write_text("#!/bin/sh\n", encoding="utf-8")
+        opencode.chmod(0o755)
+        with mock.patch.dict(
+            sandbox.os.environ, {"PATH": str(bin_dir)}, clear=False
+        ):
+            self.assert_fatal(
+                str(bin_dir), "managed sandbox destination", ignore_missing=True
+            )
 
 
 class PipeIdleTest(unittest.IsolatedAsyncioTestCase):
@@ -2877,6 +3216,131 @@ class BwrapArgvTest(unittest.TestCase):
         )
         # The empty mountpoint placeholder is removed host-side after the run.
         self.assertFalse(config.exists())
+
+    def test_project_config_cannot_set_readonly_paths(self) -> None:
+        data = self.root / "data"
+        data.mkdir()
+        config = self.project / "opencode-sandbox.yaml"
+        config.write_text(
+            f"runtime:\n  readonly_paths:\n    - {data}\n",
+            encoding="utf-8",
+        )
+        result = self.run_script()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("runtime.readonly_paths", result.stderr)
+        self.assertIn("user-config/env only", result.stderr)
+        self.assertFalse(self.argv_file.exists())
+
+    def test_readonly_paths_emit_ro_bind_shallowest_first_after_managed(self) -> None:
+        data = self.root / "data"
+        nested = data / "sub"
+        another = self.root / "another"
+        nested.mkdir(parents=True)
+        another.mkdir()
+        result = self.run_script(
+            {
+                "OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS": (
+                    f"{nested}:{data}:{another}"
+                )
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.argv()
+        expected = [
+            ["--ro-bind", str(path), str(path)]
+            for path in sorted(
+                [data.resolve(), nested.resolve(), another.resolve()],
+                key=lambda path: (len(path.parts), str(path)),
+            )
+        ]
+        targets = {str(path) for path in (data, nested, another)}
+        emitted = [
+            bind
+            for bind in self.bind_pairs(args, "--ro-bind")
+            if bind[1] in targets
+        ]
+        self.assertEqual(emitted, expected)
+        self.assertEqual(
+            [
+                bind
+                for bind in self.bind_pairs(args, "--ro-bind-try")
+                if bind[1] in targets
+            ],
+            [],
+        )
+        # Appended after the managed binds, before --chdir.
+        first_index = args.index(str(data))
+        self.assertGreater(first_index, args.index("/etc/ca-certificates"))
+        self.assertGreater(args.index("--chdir"), first_index)
+
+    def test_readonly_paths_ordering_across_network_modes(self) -> None:
+        data = self.root / "data"
+        nested = data / "sub"
+        nested.mkdir(parents=True)
+        expected = [
+            ["--ro-bind", str(data.resolve()), str(data.resolve())],
+            ["--ro-bind", str(nested.resolve()), str(nested.resolve())],
+        ]
+        for mode in ("offline", "host", "proxy"):
+            with self.subTest(mode=mode):
+                env = {
+                    "OPENCODE_SANDBOX_NETWORK_MODE": mode,
+                    "OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS": (
+                        f"{nested}:{data}"
+                    ),
+                }
+                if mode == "proxy":
+                    pasta_stub = self.bin / "pasta"
+                    pasta_stub.write_text(PASTA_STUB, encoding="utf-8")
+                    pasta_stub.chmod(0o755)
+                    bwrap_stub = self.bin / "bwrap"
+                    bwrap_stub.write_text(
+                        BWRAP_STATUS_STUB, encoding="utf-8"
+                    )
+                    bwrap_stub.chmod(0o755)
+                    env["OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS"] = "openrouter.ai"
+                result = self.run_script(env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = self.argv()
+                emitted = [
+                    bind
+                    for bind in self.bind_pairs(args, "--ro-bind")
+                    if bind[1] in {str(data), str(nested)}
+                ]
+                self.assertEqual(emitted, expected)
+                self.assertLess(args.index(str(data)), args.index("--chdir"))
+
+    def test_readonly_missing_path_skipped_with_warning(self) -> None:
+        missing = self.root / "missing"
+        result = self.run_script(
+            {
+                "OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS": str(missing),
+                "OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS_IGNORE_MISSING": "1",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning:", result.stderr)
+        self.assertIn(str(missing), result.stderr)
+        bind_targets = [
+            bind[2] for bind in self.bind_pairs(self.argv(), "--ro-bind")
+        ]
+        self.assertNotIn(str(missing), bind_targets)
+
+    def test_readonly_paths_empty_and_unset_emit_no_extra_binds(self) -> None:
+        for env in (
+            {},
+            {"OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS": ""},
+        ):
+            with self.subTest(env=env):
+                result = self.run_script(env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = self.argv()
+                self.assertFalse(
+                    any(
+                        bind[1].startswith(str(self.root / "data"))
+                        for bind in self.bind_pairs(args, "--ro-bind")
+                    )
+                )
 
     def test_remote_pair_binds_a_writable_config_copy(self) -> None:
         result = self.run_script({"OPENCODE_SANDBOX_PAIRING_MODE": "remote"})
@@ -6998,6 +7462,39 @@ class SandboxE2ETest(unittest.TestCase):
             (self.project / "project-marker").is_file(), self.output(result)
         )
         self.assertFalse((self.home / "home-marker").exists(), self.output(result))
+
+    def test_e2e_readonly_path_is_readable_and_not_writable(self) -> None:
+        data = Path(self.tmp.name) / "readonly-data"
+        data.mkdir()
+        mounted = data / "mounted.txt"
+        mounted.write_text("readonly-content", encoding="utf-8")
+        extra_env = {"OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS": str(data)}
+        result = self.run_sandbox(
+            "read-file", str(mounted), extra_env=extra_env
+        )
+        self.assertIn("READABLE", result.stdout, self.output(result))
+        result = self.run_sandbox("write-file", str(mounted), extra_env=extra_env)
+        self.assertIn("FAILED", result.stdout, self.output(result))
+        self.assertEqual(mounted.read_text(encoding="utf-8"), "readonly-content")
+        # A new file in the read-only directory is refused too.
+        result = self.run_sandbox(
+            "write-file", str(data / "new.txt"), extra_env=extra_env
+        )
+        self.assertIn("FAILED", result.stdout, self.output(result))
+        self.assertFalse((data / "new.txt").exists())
+
+    def test_e2e_missing_readonly_path_ignored_starts_sandbox(self) -> None:
+        missing = Path(self.tmp.name) / "missing-readonly"
+        result = self.run_sandbox(
+            "env",
+            extra_env={
+                "OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS": str(missing),
+                "OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS_IGNORE_MISSING": "1",
+            },
+        )
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("warning:", result.stderr)
+        self.assertIn(str(missing), result.stderr)
 
     def test_e2e_project_config_is_read_only(self) -> None:
         config = self.project / "opencode-sandbox.yaml"

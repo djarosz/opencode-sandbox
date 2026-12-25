@@ -1,6 +1,6 @@
 # Read-only extra paths (`runtime.readonly_paths`)
 
-Status: **planned** (not implemented)
+Status: **implemented**
 Audience: coding agents implementing the feature and reviewers checking config
 parsing, mount ordering and fail-closed validation.
 Scope: `opencode-sandbox` (the single-file launcher), YAML config, bwrap mount
@@ -50,7 +50,8 @@ for the source restriction in §2.3.
 
 Parsing rules:
 
-- YAML list entries are preserved verbatim so paths containing spaces work.
+- YAML list entries preserve spaces verbatim; entries containing `:` are
+  rejected because the list is joined into the colon-separated value.
 - A YAML scalar or env value is split on `:` (PATH-style). Empty entries in a
   colon-separated string (for example a trailing `:`) are fatal, not silently
   dropped.

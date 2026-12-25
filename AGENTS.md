@@ -23,13 +23,14 @@ No CI, Makefile, or packaging files. Keep it that way unless asked; keep `README
 
 ## Tests
 Commands (fast unit run, `-k` subset, opt-in `OPENCODE_SANDBOX_E2E=1`) are in
-`README.md` → Testing. Baseline: 402 tests, 23 E2E skipped (24 when run as root), ~25s. Keep green.
+`README.md` → Testing. Baseline: 434 tests, 25 E2E skipped (26 when run as root), ~32s. Keep green.
 If a repo-local `.venv/` exists (see `README.md` → Testing), use it as the Python environment (`.venv/bin/python`, or activate it) instead of the system `python3`.
 
 ## Architecture map (by region, line refs drift; re-grep names)
 - Constants / env schema: top block (`DEFAULT_ALLOW_HOSTS`, `BLOCKED_NETWORKS`, `ENV_PASSTHROUGH`, `RESERVED_ENV`, `KEY_PATTERN`, `SENSITIVE_ENV_PATTERN`); env is parsed in `main()`.
 - Seccomp: `BpfAssembler`, `build_seccomp_filter`, `open_seccomp_filter` — hand-built BPF filter written to a fd passed to `bwrap --seccomp`; also denies `ioctl(TIOCSTI)` (guards the `runtime.tty` key). `--new-session` is gated on `OPENCODE_SANDBOX_RUNTIME_TTY` (`isolated` default, `shared` omits it).
 - Allowlist matching: `split_patterns`, `matches_host`, `is_public_ip` (blocks `BLOCKED_NETWORKS` even on allowlisted hosts).
+- Extra read-only paths (`runtime.readonly_paths`, user config/env only): `selected_readonly_paths_ignore_missing`, `split_readonly_paths`, `resolve_readonly_paths`, `managed_sandbox_destinations`; validated in `main()` before network/identity setup and appended as same-path `--ro-bind` args to `extra_binds` shallowest-first.
 - `SandboxProxy` — asyncio HTTPS/`CONNECT` proxy on host loopback, single unauthenticated listener, allowlist + concurrent tunnel cap (`max_tunnels()` from `OPENCODE_SANDBOX_NETWORK_MAX_TUNNELS`/`network.max_tunnels`, default `MAX_TUNNELS=64`, 0 disables) + `TUNNEL_IDLE_TIMEOUT` (0 disables). Runs in a daemon thread; `start()`/`stop()`.
 - Pairing: `selected_pairing_mode` (`off|remote|lan|both`), `selected_tls_mode` (`off|generate|on`); pairing itself is performed inside the sandboxed opencode TUI via `/terminal` (`opencode pair --remote` or `opencode pair --url http(s)://<lan_address>:<port>`). `both` enables the remote and LAN surfaces in one run (one shared identity/password/port/TLS selection) and requires `proxy` mode with the `pasta` backend. No host-side pairing links, QR codes or pairing state files exist.
 - Network backends: `select_net_backend` (default `pasta`; `slirp4netns` explicit opt-in; no `auto`), `build_pasta_command`, `build_slirp_command`, `run_bwrap_proxy`, `_start_pasta`, `_start_slirp`, plus slirp nft egress filter (`build_slirp_egress_rules`, `install_slirp_egress_filter`). Pasta `-t 127.0.0.1/<publish>:<sandbox>` (`--host-lo-to-ns-lo`) is used for the LAN relay only.

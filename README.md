@@ -267,10 +267,13 @@ either `opencode pair --remote` or `opencode pair --url http(s)://...`.
 ## Configuration
 
 Settings can be placed in `~/.config/opencode-sandbox/opencode-sandbox.yaml`
-(user-wide, all keys) or `./opencode-sandbox.yaml` (project, all keys; overrides
-the user file per key). Real `OPENCODE_SANDBOX_*` environment variables override
-both files per key. Precedence, highest to lowest: environment variable →
-project config file → user config file → built-in default.
+(user-wide, all keys) or `./opencode-sandbox.yaml` (project, all keys except
+the user-config/env-only `runtime.readonly_paths` and
+`runtime.readonly_paths_ignore_missing`; overrides the user file per key).
+Setting either read-only path key in the project file is fatal. Real
+`OPENCODE_SANDBOX_*` environment variables override both files per key.
+Precedence, highest to lowest: environment variable → project config file →
+user config file → built-in default.
 
 See [`opencode-sandbox-sample.yaml`](opencode-sandbox-sample.yaml) for every
 parameter, accepted values, defaults (including the default allowlist) and the
@@ -290,6 +293,32 @@ each leaf maps to `OPENCODE_SANDBOX_<GROUP>_<LEAF>` (e.g.
 `pairing.tls.mode` -> `OPENCODE_SANDBOX_PAIRING_TLS_MODE`). Flat (pre-grouping)
 keys are rejected as unknown. Identity reset is environment-only
 (`OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET=1`) and is not a YAML key.
+
+### Extra read-only paths (`runtime.readonly_paths`)
+
+`runtime.readonly_paths` (env `OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS`,
+colon-separated) bind-mounts additional existing host paths read-only into the
+sandbox at the same canonical absolute path (`bwrap --ro-bind <canonical>
+<canonical>`). Accept a YAML list of non-empty paths or one colon-separated
+string (YAML list entries cannot contain `:`); `~` expands from `HOME`
+(only `~`/`~/...`; `~user` is rejected), redundant leading `//` collapses to
+`/` before and after resolution, NUL bytes are rejected, relative paths resolve
+from the project directory, and symlinks resolve strictly. Accepted paths are
+sorted shallowest-first and appended after launcher-managed mounts;
+`--ro-bind-try` is never used.
+
+Both this key and `runtime.readonly_paths_ignore_missing` (env
+`OPENCODE_SANDBOX_RUNTIME_READONLY_PATHS_IGNORE_MISSING`, env `1`/`0`, YAML
+`true`/`false`, default `false`) are accepted only from the user-wide config
+file and environment — never from the untrusted project file.
+
+Missing paths fail startup by default; with
+`runtime.readonly_paths_ignore_missing: true` each missing path is skipped with
+a `warning:` on stderr. Structural violations (`/`, duplicates, virtual
+filesystems `/proc`/`/dev`/`/sys`, paths equal to or ancestors of
+launcher-managed mount destinations, and paths overlapping
+`~/.local/state/opencode-sandbox`, including via symlinks) and non-missing stat
+errors remain fatal.
 
 The sandboxed process starts from a cleared environment: only `HOME`, `PATH`,
 the proxy variables, and a small locale/terminal passthrough list are
@@ -312,15 +341,23 @@ confidentiality boundary:
 - `slirp4netns` is weaker than `pasta`: it NATs the sandbox and can reach host
   loopback at `10.0.2.2` and the public internet, which the allowlist does not
   constrain unless the nftables egress filter is installed. Prefer `pasta`.
-- `./opencode-sandbox.yaml` is project-local, untrusted input but accepts every
-  key. It is mounted read-only into the sandbox (an empty read-only placeholder
-  when it is absent), so the sandboxed workload cannot modify or create it, and
-  the launcher's only write (the persistent port) happens host-side before the
-  sandbox starts. A config an untrusted repository ships is still applied as-is:
-  review it before running an untrusted project, since it can weaken network,
-  seccomp, env, pairing, identity or LAN/TLS isolation. `pairing.mode: both`
-  deliberately enables dual exposure (internet OpenTunnel and host LAN relay)
-  from one persistent identity, password, port and TLS selection.
+- `./opencode-sandbox.yaml` is project-local, untrusted input and accepts every
+  key except `runtime.readonly_paths` / `runtime.readonly_paths_ignore_missing`
+  (user-config/env only, so a repository cannot request host-file mounts). It is
+  mounted read-only into the sandbox (an empty read-only placeholder when it is
+  absent), so the sandboxed workload cannot modify or create it, and the
+  launcher's only write (the persistent port) happens host-side before the
+  sandbox starts. A config an untrusted repository ships is still applied
+  as-is: review it before running an untrusted project, since it can weaken
+  network, seccomp, env, pairing, identity or LAN/TLS isolation.
+  `pairing.mode: both` deliberately enables dual exposure (internet OpenTunnel
+  and host LAN relay) from one persistent identity, password, port and TLS
+  selection.
+- Extra read-only paths only expose additional host files to the sandbox; they
+  never grant write access and do not make it a confidentiality boundary.
+  Sources inside or overlapping `~/.local/state/opencode-sandbox` are rejected
+  so host-only identity, TLS, proxy logs and per-run state stay private, and
+  mounts that would shadow launcher-managed destinations are refused.
 - Persistent identities live in `~/.local/state/opencode-sandbox/project/<key>/identity/`
   (or `.../shared/identity/`) and are never bound into the sandbox; only the
   OpenTunnel key/certificate directory is exposed there (writable). The sandbox
