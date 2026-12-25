@@ -21,7 +21,7 @@ new nested config group:
 pairing:
   tls:
     mode: off       # off | generate | on
-    host: ""        # optional hostname override; mandatory with lan_addr=0.0.0.0
+    host: ""        # optional hostname override; mandatory with lan_addresses=0.0.0.0
     cert: ""        # mode=on only; may be a fullchain PEM
     key: ""         # mode=on only
 ```
@@ -87,20 +87,23 @@ default). Unknown groups/keys, wrong types and malformed YAML remain fatal.
 Effective host selection, in order:
 
 1. `pairing.tls.host` if set.
-2. Configured DNS hostname from `pairing.lan_addr` if `lan_addr` is a hostname.
-3. IPv4 config value if `lan_addr` is an IPv4 literal other than `0.0.0.0`.
-4. Discovered private IPv4 if `lan_addr: private`.
-5. `lan_addr: 0.0.0.0`: in `mode=generate`, `pairing.tls.host` is mandatory
-   (a wildcard bind has no single CN/SAN identity). Bind remains wildcard;
-   certificate SANs include the hostname and all advertised private IPv4
-   addresses so both hostname and IP clients validate. Advertise
-   `https://<host>:<port>` (and optionally the IP URLs). In `mode=on` the user
-   supplies their own certificate, so `host` is optional; without it, advertise
-   each `https://<advertised_ip>:<port>` as today.
+2. Otherwise the normalized first entry of `pairing.lan_addresses`:
+   - configured DNS hostname -> lowercase hostname;
+   - IPv4 literal -> its IPv4 string;
+   - `private` -> resolved private IPv4;
+   - `0.0.0.0` -> fatal in `mode=generate` (requires `pairing.tls.host`).
 
-Binding still uses the resolved IPv4 from `resolve_lan_address()`. For a
-hostname `lan_addr` (or `tls.host`), the advertised/pairing URL uses the name,
-not the resolved IP, so TLS hostname verification matches.
+In `mode=generate`, `pairing.lan_addresses=0.0.0.0` still requires
+`pairing.tls.host`. The generated certificate SAN covers all configured
+addresses (hostnames as DNS names, IPv4s/`private`/`0.0.0.0` expansion as IP
+SANs) plus `pairing.tls.host` when set. Advertised URLs list every configured
+entry in order, with `pairing.tls.host` prepended as primary; in `mode=on`
+`host` is optional and without it each configured entry (all advertised
+private IPv4s for `0.0.0.0`) is advertised.
+
+Binding uses every resolved IPv4 from `resolve_lan_addresses()`. For a
+hostname `lan_addresses` entry (or `tls.host`), the advertised/pairing URL uses
+the name, not the resolved IP, so TLS hostname verification matches.
 
 `print_lan_pairing` prints `https://<effective_host>:<port>` when TLS is active
 and `http://<address>:<port>` otherwise. Update the pairing hint and docs to show
@@ -138,13 +141,14 @@ no-follow/atomic semantics consistent with the launcher's other private files.
 
 ### 4.3 File names and selection
 
-For the current `lan_addr`:
+For the current primary identity (see §3):
 
-- `<lan_addr>_<YYYYMMDD>.key`
-- `<lan_addr>_<YYYYMMDD>.crt`
+- `<primary>_<YYYYMMDD>.key`
+- `<primary>_<YYYYMMDD>.crt`
 
 `YYYYMMDD` is the UTC expiration date. Selection scans the TLS directory for
-`<lan_addr>_*.crt` with matching `.key` stem:
+`<primary>_<YYYYMMDD>.crt` with matching `.key` stem and cleans up stale
+generated pairs for other primary identities in the same directory:
 
 - Valid, unexpired and identity matches effective CN/SAN: reuse it.
 - Missing pair: generate a new pair.
@@ -152,8 +156,9 @@ For the current `lan_addr`:
 - Key missing/mismatched, cert unreadable, or identity (CN/SAN) does not match
   the current effective host/IP (e.g. `pairing.tls.host` changed): regenerate and
   remove the previous generated pair.
-- Only remove generated files matching the pattern in the TLS directory; never
-  remove user-supplied paths.
+- Only remove generated files matching the `<host>_<YYYYMMDD>.{crt,key}`
+  pattern in the TLS directory; never remove unrelated files or user-supplied
+  `mode=on` certificates/keys.
 
 Concurrency: shared scope already holds the identity lock; project scope should
 use atomic temp generation/rename so concurrent runs cannot observe a partial
@@ -168,7 +173,7 @@ pair.
   key does not match certificate (only when LAN relay is active).
 - Accept leaf+chain fullchain PEM in `cert`.
 - Advertise `https://<effective_host>:<port>` using `tls.host` if given,
-  otherwise §3 (for `lan_addr=0.0.0.0` without `host`, advertise each
+  otherwise §3 (for `lan_addresses=0.0.0.0` without `host`, advertise each
   `https://<advertised_ip>:<port>`).
 - No automatic generation or removal of supplied files.
 - Trust the user: do not validate that the supplied certificate CN/SAN matches
@@ -247,7 +252,7 @@ the new `projects/<project.key>` path.
   - reuse valid pair; regenerate expired and remove previous; regenerate on
     host/identity mismatch; remove previous generated pair only.
   - permissions `0700`/`0600`; project vs shared directory selection.
-  - `lan_addr=0.0.0.0` requires `tls.host`; hostname `lan_addr` URL uses name.
+  - `lan_addresses=0.0.0.0` requires `tls.host`; hostname entry URL uses name.
 - `LanRelay` TLS handshake succeeds and forwards to a loopback test upstream;
   plain HTTP still works in `mode=off`.
 - Project state moves to `projects/<project.key>`; reserved keys include
@@ -260,8 +265,8 @@ the new `projects/<project.key>` path.
 ## 10. Resolved decisions
 
 1. `pairing.tls.host` is required only in `mode=generate` (including
-   `lan_addr=0.0.0.0`). In `mode=on` the user supplies their own certificate and
-   `host` is optional.
+   `lan_addresses=0.0.0.0`). In `mode=on` the user supplies their own
+   certificate and `host` is optional.
 2. `mode=on` trusts the user's certificate; do not validate CN/SAN against the
    advertised host.
 3. Old flat `SANDBOX_ROOT/<project.key>` state directories are ignored and left

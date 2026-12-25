@@ -33,8 +33,8 @@ scope.
 │       │   ├── service.json              (password, remote.route, remoteAccepted)
 │       │   └── opentunnel/               (tunnel keys; bound into sandbox for remote)
 │       ├── tls/                          (0700, generated TLS pair)
-│       │   ├── <lan_addr>_<YYYYMMDD>.crt
-│       │   └── <lan_addr>_<YYYYMMDD>.key
+│       │   ├── <primary>_<YYYYMMDD>.crt
+│       │   └── <primary>_<YYYYMMDD>.key
 │       └── proxy/                        (0700, launcher-side network logs)
 │           ├── sandbox-proxy.log
 │           ├── lan-relay.log
@@ -65,7 +65,8 @@ Rules:
   (`state/service-config-<pid>.json`, `state/config-<pid>`,
   `state/.net-sync-<pid>-<ns>`) so concurrent launches of one project do not
   rewrite each other's port or config copy. Generated TLS file names encode
-  the LAN address and UTC expiry date, not the project key.
+  the certificate primary identity (`pairing.tls.host` or the first
+  `pairing.lan_addresses` entry) and UTC expiry date, not the project key.
 - Files are created with no-follow/atomic semantics (`O_NOFOLLOW`, `0600`
   files, `0700` directories) consistent with the launcher's other private
   files.
