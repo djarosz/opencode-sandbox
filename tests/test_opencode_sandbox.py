@@ -2114,7 +2114,7 @@ class SandboxConfigTest(unittest.TestCase):
                 "  allow_hosts: evil.example\n"
                 "pairing:\n"
                 "  mode: lan\n"
-                "  lan_addr: private\n"
+                "  lan_addresses: private\n"
                 "  lan_cors: http://evil.example\n"
                 "project:\n"
                 "  key: other\n"
@@ -2131,7 +2131,7 @@ class SandboxConfigTest(unittest.TestCase):
                     "network.backend": "slirp4netns",
                     "network.allow_hosts": "evil.example",
                     "pairing.mode": "lan",
-                    "pairing.lan_addr": "private",
+                    "pairing.lan_addresses": "private",
                     "pairing.lan_cors": "http://evil.example",
                     "project.key": "other",
                     "project.identity": "shared",
@@ -2182,6 +2182,41 @@ class SandboxConfigTest(unittest.TestCase):
                 },
             )
 
+    def test_lan_addresses_yaml_forms(self) -> None:
+        cases = {
+            "pairing:\n  lan_addresses:\n    - 127.0.0.1\n    - 192.168.1.50\n":
+                "127.0.0.1 192.168.1.50",
+            "pairing:\n  lan_addresses: [127.0.0.1, 192.168.1.50]\n":
+                "127.0.0.1 192.168.1.50",
+            "pairing:\n  lan_addresses: '127.0.0.1, 192.168.1.50'\n":
+                "127.0.0.1, 192.168.1.50",
+            "pairing:\n  lan_addresses: 127.0.0.1\n": "127.0.0.1",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "opencode-sandbox.yaml"
+                    self.write_file(path, text)
+                    self.assertEqual(
+                        sandbox.read_sandbox_config_file(path),
+                        {"pairing.lan_addresses": expected},
+                    )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            project = root / "project"
+            project.mkdir()
+            self.write_file(
+                project / "opencode-sandbox.yaml",
+                "pairing:\n  lan_addresses: [192.168.1.50, private]\n",
+            )
+            with mock.patch.dict(sandbox.os.environ, {}, clear=True):
+                sandbox.apply_sandbox_config(project, home)
+                self.assertEqual(
+                    sandbox.os.environ["OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES"],
+                    "192.168.1.50 private",
+                )
+
     def test_missing_files_are_a_noop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2195,7 +2230,7 @@ class SandboxConfigTest(unittest.TestCase):
         self.assertEqual(set(values), set(sandbox.CONFIG_KEY_ENV))
         self.assertEqual(values["network.backend"], "pasta")
         self.assertEqual(values["pairing.mode"], "off")
-        self.assertEqual(values["pairing.lan_addr"], "127.0.0.1")
+        self.assertEqual(values["pairing.lan_addresses"], "127.0.0.1")
         self.assertEqual(values["pairing.tls.mode"], "off")
         self.assertEqual(values["pairing.tls.host"], "")
         self.assertEqual(values["pairing.tls.cert"], "")
@@ -2214,7 +2249,7 @@ class SandboxConfigTest(unittest.TestCase):
             "    host: phone.example\n"
             "    cert: certs/lan.crt\n"
             "    key: certs/lan.key\n"
-            "  lan_addr: 192.168.1.50\n"
+            "  lan_addresses: 192.168.1.50\n"
         )
         parsed = sandbox.parse_sandbox_yaml(text)
         self.assertEqual(
@@ -2228,7 +2263,7 @@ class SandboxConfigTest(unittest.TestCase):
                         "cert": "certs/lan.crt",
                         "key": "certs/lan.key",
                     },
-                    "lan_addr": "192.168.1.50",
+                    "lan_addresses": "192.168.1.50",
                 }
             },
         )
@@ -2239,7 +2274,7 @@ class SandboxConfigTest(unittest.TestCase):
                 sandbox.read_sandbox_config_file(path),
                 {
                     "pairing.mode": "lan",
-                    "pairing.lan_addr": "192.168.1.50",
+                    "pairing.lan_addresses": "192.168.1.50",
                     "pairing.tls.mode": "generate",
                     "pairing.tls.host": "phone.example",
                     "pairing.tls.cert": "certs/lan.crt",
@@ -2355,7 +2390,11 @@ class SandboxConfigTest(unittest.TestCase):
             "pairing:\n  remote: true\n": "unknown config key 'pairing.remote'",
             "pairing:\n  lan: auto\n": "unknown config key 'pairing.lan'",
             "pairing:\n  mode: 1\n": "invalid value for 'pairing.mode'",
-            "pairing:\n  lan_addr: [1]\n": "invalid value for 'pairing.lan_addr'",
+            "pairing:\n  lan_addresses: [1]\n": "invalid value for 'pairing.lan_addresses'",
+            "pairing:\n  lan_addresses: []\n": "invalid value for 'pairing.lan_addresses'",
+            "pairing:\n  lan_addresses: ''\n": "invalid value for 'pairing.lan_addresses'",
+            "pairing:\n  lan_addresses:\n    - ' '\n": "invalid value for 'pairing.lan_addresses'",
+            "pairing:\n  lan_addr: 127.0.0.1\n": "unknown config key 'pairing.lan_addr'",
             "network:\n  allow_hosts: [1]\n": "invalid value for 'network.allow_hosts'",
             "network:\n  mode: true\n": "invalid value for 'network.mode'",
             "runtime:\n  seccomp: 0\n": "invalid value for 'runtime.seccomp'",
@@ -3492,12 +3531,12 @@ class CliBehaviourTest(unittest.TestCase):
     def test_lan_settings_are_ignored_when_pairing_off(self) -> None:
         result = self.run_offline_with_stub(
             {
-                "OPENCODE_SANDBOX_PAIRING_LAN_ADDR": "missing.invalid",
+                "OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES": "missing.invalid",
                 "OPENCODE_SANDBOX_PAIRING_LAN_CORS": "not-an-origin",
             }
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("OPENCODE_SANDBOX_PAIRING_LAN_ADDR", result.stderr)
+        self.assertNotIn("OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES", result.stderr)
 
     def test_empty_allowlist_in_proxy_mode(self) -> None:
         result = self.run_script(
@@ -3875,11 +3914,11 @@ class CliBehaviourTest(unittest.TestCase):
             env={
                 "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
                 "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
-                "OPENCODE_SANDBOX_PAIRING_LAN_ADDR": "192.0.2.1",
+                "OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES": "192.0.2.1",
                 "PATH": str(self.stub_bin),
             }
         )
-        self.assert_dies(result, "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR")
+        self.assert_dies(result, "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES")
         self.assertIn("not bindable", result.stderr)
         self.assertFalse(
             (self.home / ".local/state/opencode-sandbox/project").exists()
@@ -3936,7 +3975,7 @@ class LanRunWiringTest(unittest.TestCase):
                 "OPENCODE_SANDBOX_NETWORK_BACKEND": "pasta",
                 "OPENCODE_SANDBOX_PROJECT_KEY": "lan-key",
                 "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
-                "OPENCODE_SANDBOX_PAIRING_LAN_ADDR": "127.0.0.1",
+                "OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES": "127.0.0.1",
                 "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
                 "OPENCODE_SANDBOX_PAIRING_LAN_CORS": "http://192.168.1.50:3000",
                 "BWRAP_ARGV_OUT": str(self.argv_file),
@@ -3967,6 +4006,40 @@ class LanRunWiringTest(unittest.TestCase):
         self.assertRegex(data["password"], r"^[0-9a-f]{64}$")
         # The explicit env port must not be claimed into the project file.
         self.assertFalse((self.project / "opencode-sandbox.yaml").exists())
+
+    def test_lan_run_binds_all_configured_addresses(self) -> None:
+        port = self.free_port()
+        result = self.run_lan(
+            {
+                "OPENCODE_SANDBOX_PROJECT_KEY": "lan-multi",
+                "OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES": "127.0.0.1, 127.0.0.2",
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first = result.stderr.index(f"LAN: http://127.0.0.1:{port}")
+        second = result.stderr.index(f"LAN: http://127.0.0.2:{port}")
+        self.assertLess(first, second)
+        self.assertNotIn("opencode pair --url", result.stderr)
+
+    def test_lan_second_address_bind_failure_exits_before_bwrap(self) -> None:
+        occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(occupied.close)
+        occupied.bind(("127.0.0.2", 0))
+        occupied.listen()
+        port = occupied.getsockname()[1]
+        result = self.run_lan(
+            {
+                "OPENCODE_SANDBOX_PROJECT_KEY": "lan-multi-fail",
+                "OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES": "127.0.0.1, 127.0.0.2",
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
+            }
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("127.0.0.2", result.stderr)
+        self.assertIn(str(port), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.argv_file.exists())
 
     def test_proxy_and_relay_logs_live_under_project_dir(self) -> None:
         port = self.free_port()
@@ -4044,7 +4117,7 @@ class LanRunWiringTest(unittest.TestCase):
             "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
             "OPENCODE_SANDBOX_NETWORK_BACKEND": "pasta",
             "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
-            "OPENCODE_SANDBOX_PAIRING_LAN_ADDR": "127.0.0.1",
+            "OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES": "127.0.0.1",
             "BWRAP_ARGV_OUT": str(self.argv_file),
             "SERVICE_OUT": str(self.service_out),
         }
@@ -4139,8 +4212,7 @@ class LanTlsTest(unittest.TestCase):
     def prepare(self, **overrides: object) -> tuple[object, list[str], Path | None]:
         kwargs: dict[str, object] = {
             "mode": "off",
-            "lan_addr_raw": "127.0.0.1",
-            "bind_address": "127.0.0.1",
+            "lan_addresses": ["127.0.0.1"],
             "tls_host_raw": "",
             "cert_raw": "",
             "key_raw": "",
@@ -4213,66 +4285,108 @@ class LanTlsTest(unittest.TestCase):
             sandbox, "lan_pairing_addresses", return_value=["192.168.1.50"]
         ):
             self.assertEqual(
-                sandbox.lan_advertised_hosts("0.0.0.0", "0.0.0.0", False, ""),
+                sandbox.lan_advertised_hosts(["0.0.0.0"], False, ""),
                 ["192.168.1.50"],
             )
             self.assertEqual(
                 sandbox.lan_advertised_hosts(
-                    "0.0.0.0", "0.0.0.0", True, "phone.example"
+                    ["0.0.0.0"], True, "phone.example"
                 ),
                 ["phone.example", "192.168.1.50"],
             )
             self.assertEqual(
-                sandbox.lan_advertised_hosts("0.0.0.0", "0.0.0.0", True, ""),
+                sandbox.lan_advertised_hosts(["0.0.0.0"], True, ""),
                 ["192.168.1.50"],
             )
         self.assertEqual(
-            sandbox.lan_advertised_hosts("192.168.1.50", "192.168.1.50", False, ""),
+            sandbox.lan_advertised_hosts(["192.168.1.50"], False, ""),
             ["192.168.1.50"],
         )
-        self.assertEqual(
-            sandbox.lan_advertised_hosts("phone.example", "192.168.1.30", True, ""),
-            ["phone.example"],
-        )
-        self.assertEqual(
-            sandbox.lan_advertised_hosts("private", "192.168.1.20", False, ""),
-            ["192.168.1.20"],
-        )
+        with mock.patch.object(
+            sandbox.socket,
+            "getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.30", 0))],
+        ):
+            self.assertEqual(
+                sandbox.lan_advertised_hosts(["phone.example"], True, ""),
+                ["phone.example"],
+            )
+            self.assertEqual(
+                sandbox.lan_advertised_hosts(
+                    ["phone.example", "192.168.1.50", "phone.example"], False, ""
+                ),
+                ["phone.example", "192.168.1.50"],
+            )
+        with mock.patch.object(
+            sandbox, "discover_lan_ip", return_value="192.168.1.20"
+        ):
+            self.assertEqual(
+                sandbox.lan_advertised_hosts(["private"], False, ""),
+                ["192.168.1.20"],
+            )
         self.assertEqual(
             sandbox.lan_advertised_hosts(
-                "192.168.1.50", "192.168.1.50", True, "phone.example"
+                ["192.168.1.50"], True, "phone.example"
             ),
-            ["phone.example"],
+            ["phone.example", "192.168.1.50"],
         )
 
     def test_primary_and_sans(self) -> None:
+        with mock.patch.object(
+            sandbox.socket,
+            "getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.30", 0))],
+        ):
+            self.assertEqual(
+                sandbox.lan_tls_primary_host(["phone.example"], ""),
+                "phone.example",
+            )
         self.assertEqual(
-            sandbox.lan_tls_primary_host("phone.example", "192.168.1.30", ""),
-            "phone.example",
-        )
-        self.assertEqual(
-            sandbox.lan_tls_primary_host("192.168.1.50", "192.168.1.50", ""),
+            sandbox.lan_tls_primary_host(["192.168.1.50"], ""),
             "192.168.1.50",
         )
+        with mock.patch.object(
+            sandbox, "discover_lan_ip", return_value="192.168.1.20"
+        ):
+            self.assertEqual(
+                sandbox.lan_tls_primary_host(["private"], ""),
+                "192.168.1.20",
+            )
         self.assertEqual(
-            sandbox.lan_tls_primary_host("private", "192.168.1.20", ""),
-            "192.168.1.20",
-        )
-        self.assertEqual(
-            sandbox.lan_tls_primary_host("192.168.1.50", "192.168.1.50", "x.example"),
+            sandbox.lan_tls_primary_host(["192.168.1.50"], "x.example"),
             "x.example",
         )
         with mock.patch.object(
             sandbox, "lan_pairing_addresses", return_value=["192.168.1.50", "10.0.0.5"]
         ):
             self.assertEqual(
-                sandbox.lan_tls_san_hosts("0.0.0.0", "0.0.0.0", "phone.example"),
+                sandbox.lan_tls_san_hosts(["0.0.0.0"], "phone.example"),
                 ["phone.example", "192.168.1.50", "10.0.0.5"],
+            )
+        with mock.patch.object(
+            sandbox.socket,
+            "getaddrinfo",
+            return_value=[
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.30", 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.8", 0)),
+            ],
+        ):
+            self.assertEqual(
+                sandbox.lan_tls_san_hosts(
+                    ["phone.example", "192.168.1.50"], "phone.example"
+                ),
+                ["phone.example", "192.168.1.50"],
+            )
+            self.assertEqual(
+                sandbox.lan_tls_san_hosts(
+                    ["phone.example", "192.168.1.50"], "x.example"
+                ),
+                ["x.example", "phone.example", "192.168.1.50"],
             )
         stderr = io.StringIO()
         with redirect_stderr(stderr):
             with self.assertRaises(SystemExit):
-                sandbox.lan_tls_primary_host("0.0.0.0", "0.0.0.0", "")
+                sandbox.lan_tls_primary_host(["0.0.0.0"], "")
         self.assertIn("requires OPENCODE_SANDBOX_PAIRING_TLS_HOST", stderr.getvalue())
 
     def test_print_lan_pairing_scheme(self) -> None:
@@ -4297,14 +4411,27 @@ class LanTlsTest(unittest.TestCase):
     def test_mode_off_ignores_host_cert_and_key(self) -> None:
         context, hosts, tls_dir = self.prepare(
             mode="off",
-            lan_addr_raw="192.168.1.50",
-            bind_address="192.168.1.50",
+            lan_addresses=["192.168.1.50", "192.168.1.51", "192.168.1.50"],
             tls_host_raw="not a host!",
             cert_raw="/missing/cert.pem",
             key_raw="~/missing/key.pem",
         )
         self.assertIsNone(context)
-        self.assertEqual(hosts, ["192.168.1.50"])
+        self.assertEqual(hosts, ["192.168.1.50", "192.168.1.51"])
+        self.assertIsNone(tls_dir)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_mode_on_advertises_all_entries_and_tls_host(self) -> None:
+        cert, key = make_openssl_cert(self.root / "certs")
+        context, hosts, tls_dir = self.prepare(
+            mode="on",
+            lan_addresses=["192.168.1.50", "192.168.1.51"],
+            tls_host_raw="phone.example",
+            cert_raw=str(cert),
+            key_raw=str(key),
+        )
+        self.assertIsInstance(context, ssl.SSLContext)
+        self.assertEqual(hosts, ["phone.example", "192.168.1.50", "192.168.1.51"])
         self.assertIsNone(tls_dir)
 
     def test_mode_on_requires_cert_and_key(self) -> None:
@@ -4352,8 +4479,7 @@ class LanTlsTest(unittest.TestCase):
         ):
             context, hosts, tls_dir = self.prepare(
                 mode="on",
-                lan_addr_raw="0.0.0.0",
-                bind_address="0.0.0.0",
+                lan_addresses="0.0.0.0",
                 cert_raw=str(cert),
                 key_raw=str(key),
             )
@@ -4398,8 +4524,7 @@ class LanTlsTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.prepare(
                     mode="generate",
-                    lan_addr_raw="0.0.0.0",
-                    bind_address="0.0.0.0",
+                    lan_addresses="0.0.0.0",
                 )
         self.assertIn("requires OPENCODE_SANDBOX_PAIRING_TLS_HOST", stderr.getvalue())
 
@@ -4407,8 +4532,7 @@ class LanTlsTest(unittest.TestCase):
     def test_generate_certificate_properties(self) -> None:
         context, hosts, tls_dir = self.prepare(
             mode="generate",
-            lan_addr_raw="192.168.1.50",
-            bind_address="192.168.1.50",
+            lan_addresses="192.168.1.50",
             cert_raw="/ignored/cert.pem",
             key_raw="/ignored/key.pem",
         )
@@ -4456,13 +4580,12 @@ class LanTlsTest(unittest.TestCase):
     def test_generate_host_override_dns_san(self) -> None:
         _context, hosts, tls_dir = self.prepare(
             mode="generate",
-            lan_addr_raw="192.168.1.50",
-            bind_address="192.168.1.50",
+            lan_addresses="192.168.1.50",
             tls_host_raw="phone.example",
         )
-        self.assertEqual(hosts, ["phone.example"])
+        self.assertEqual(hosts, ["phone.example", "192.168.1.50"])
         assert tls_dir is not None
-        cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        cert = next(tls_dir.glob("phone.example_*.crt"))
         subject = run_openssl(
             "x509", "-in", str(cert), "-noout", "-subject", "-nameopt", "RFC2253"
         ).stdout
@@ -4471,13 +4594,13 @@ class LanTlsTest(unittest.TestCase):
             "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"
         ).stdout
         self.assertIn("DNS:phone.example", san)
+        self.assertIn("IP Address:192.168.1.50", san)
 
     @unittest.skipUnless(openssl_path(), "openssl not installed")
     def test_generate_reuses_valid_pair(self) -> None:
         _ctx, _hosts, tls_dir = self.prepare(
             mode="generate",
-            lan_addr_raw="192.168.1.50",
-            bind_address="192.168.1.50",
+            lan_addresses="192.168.1.50",
             tls_host_raw="phone.example",
         )
         assert tls_dir is not None
@@ -4486,8 +4609,7 @@ class LanTlsTest(unittest.TestCase):
         inode = cert.stat().st_ino
         _ctx, _hosts, _tls_dir = self.prepare(
             mode="generate",
-            lan_addr_raw="192.168.1.50",
-            bind_address="192.168.1.50",
+            lan_addresses="192.168.1.50",
             tls_host_raw="phone.example",
         )
         self.assertEqual(sorted(path.name for path in tls_dir.iterdir()), first)
@@ -4497,48 +4619,55 @@ class LanTlsTest(unittest.TestCase):
     def test_generate_regenerates_on_identity_mismatch_and_keeps_others(self) -> None:
         _ctx, _hosts, tls_dir = self.prepare(
             mode="generate",
-            lan_addr_raw="192.168.1.50",
-            bind_address="192.168.1.50",
+            lan_addresses="192.168.1.50",
             tls_host_raw="phone.example",
         )
         assert tls_dir is not None
-        generated_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        generated_cert = next(tls_dir.glob("phone.example_*.crt"))
         generated_key = generated_cert.with_suffix(".key")
-        old_cert = tls_dir / "192.168.1.50_20200101.crt"
-        old_key = tls_dir / "192.168.1.50_20200101.key"
+        old_cert = tls_dir / "phone.example_20200101.crt"
+        old_key = tls_dir / "phone.example_20200101.key"
         generated_cert.rename(old_cert)
         generated_key.rename(old_key)
         keep = tls_dir / "keep.txt"
         keep.write_text("user file", encoding="utf-8")
+        user_cert = tls_dir / "user.pem"
+        user_cert.write_text("user cert", encoding="utf-8")
         _ctx, _hosts, _tls_dir = self.prepare(
             mode="generate",
-            lan_addr_raw="192.168.1.50",
-            bind_address="192.168.1.50",
+            lan_addresses="192.168.1.50",
             tls_host_raw="other.example",
         )
         self.assertFalse(old_cert.exists())
         self.assertFalse(old_key.exists())
         self.assertTrue(keep.exists())
-        new_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        self.assertTrue(user_cert.exists())
+        new_cert = next(tls_dir.glob("other.example_*.crt"))
         self.assertNotEqual(new_cert, old_cert)
+        self.assertEqual(sorted(tls_dir.glob("*.crt")), [new_cert])
         subject = run_openssl(
             "x509", "-in", str(new_cert), "-noout", "-subject", "-nameopt", "RFC2253"
         ).stdout
         self.assertIn("CN=other.example", subject)
+        san = run_openssl(
+            "x509", "-in", str(new_cert), "-noout", "-ext", "subjectAltName"
+        ).stdout
+        self.assertIn("DNS:other.example", san)
+        self.assertIn("IP Address:192.168.1.50", san)
+        self.assertNotIn("DNS:phone.example", san)
 
     @unittest.skipUnless(openssl_path(), "openssl not installed")
     def test_generate_regenerates_expired_pair(self) -> None:
         _ctx, _hosts, tls_dir = self.prepare(
             mode="generate",
-            lan_addr_raw="192.168.1.50",
-            bind_address="192.168.1.50",
+            lan_addresses="192.168.1.50",
             tls_host_raw="phone.example",
         )
         assert tls_dir is not None
-        cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        cert = next(tls_dir.glob("phone.example_*.crt"))
         key = cert.with_suffix(".key")
-        old_cert = tls_dir / "192.168.1.50_20200101.crt"
-        old_key_path = tls_dir / "192.168.1.50_20200101.key"
+        old_cert = tls_dir / "phone.example_20200101.crt"
+        old_key_path = tls_dir / "phone.example_20200101.key"
         cert.rename(old_cert)
         key.rename(old_key_path)
         old_key = old_key_path.read_bytes()
@@ -4556,13 +4685,12 @@ class LanTlsTest(unittest.TestCase):
         with mock.patch.object(sandbox, "_run_openssl", side_effect=fake_run):
             _ctx, _hosts, _tls_dir = self.prepare(
                 mode="generate",
-                lan_addr_raw="192.168.1.50",
-                bind_address="192.168.1.50",
+                lan_addresses="192.168.1.50",
                 tls_host_raw="phone.example",
             )
         self.assertFalse(old_cert.exists())
         self.assertFalse(old_key_path.exists())
-        new_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        new_cert = next(tls_dir.glob("phone.example_*.crt"))
         self.assertNotEqual(new_cert, old_cert)
         new_key = new_cert.with_suffix(".key")
         self.assertTrue(new_cert.exists())
@@ -4571,12 +4699,16 @@ class LanTlsTest(unittest.TestCase):
 
     @unittest.skipUnless(openssl_path(), "openssl not installed")
     def test_generate_hostname_lan_addr_uses_name_in_san_and_url(self) -> None:
-        _ctx, hosts, tls_dir = self.prepare(
-            mode="generate",
-            lan_addr_raw="phone.example",
-            bind_address="192.168.1.50",
-        )
-        self.assertEqual(hosts, ["phone.example"])
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.30", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.8", 0)),
+        ]
+        with mock.patch.object(sandbox.socket, "getaddrinfo", return_value=infos):
+            _ctx, hosts, tls_dir = self.prepare(
+                mode="generate",
+                lan_addresses=["phone.example", "192.168.1.50"],
+            )
+        self.assertEqual(hosts, ["phone.example", "192.168.1.50"])
         assert tls_dir is not None
         cert = next(tls_dir.glob("phone.example_*.crt"))
         subject = run_openssl(
@@ -4587,26 +4719,27 @@ class LanTlsTest(unittest.TestCase):
             "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"
         ).stdout
         self.assertIn("DNS:phone.example", san)
+        self.assertIn("IP Address:192.168.1.50", san)
+        self.assertNotIn("192.168.1.30", san)
+        self.assertNotIn("10.0.0.8", san)
 
     @unittest.skipUnless(openssl_path(), "openssl not installed")
     def test_generate_regenerates_on_missing_key(self) -> None:
         _ctx, _hosts, tls_dir = self.prepare(
             mode="generate",
-            lan_addr_raw="192.168.1.50",
-            bind_address="192.168.1.50",
+            lan_addresses="192.168.1.50",
             tls_host_raw="phone.example",
         )
         assert tls_dir is not None
-        cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        cert = next(tls_dir.glob("phone.example_*.crt"))
         key = cert.with_suffix(".key")
         key.unlink()
         _ctx, _hosts, _tls_dir = self.prepare(
             mode="generate",
-            lan_addr_raw="192.168.1.50",
-            bind_address="192.168.1.50",
+            lan_addresses="192.168.1.50",
             tls_host_raw="phone.example",
         )
-        new_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        new_cert = next(tls_dir.glob("phone.example_*.crt"))
         self.assertTrue(new_cert.with_suffix(".key").is_file())
 
     @unittest.skipUnless(openssl_path(), "openssl not installed")
@@ -4640,19 +4773,160 @@ class LanTlsTest(unittest.TestCase):
         ):
             _ctx, hosts, tls_dir = self.prepare(
                 mode="generate",
-                lan_addr_raw="0.0.0.0",
-                bind_address="0.0.0.0",
+                lan_addresses="0.0.0.0",
                 tls_host_raw="phone.example",
             )
         self.assertEqual(hosts, ["phone.example", "192.168.1.50", "10.0.0.5"])
         assert tls_dir is not None
-        cert = next(tls_dir.glob("0.0.0.0_*.crt"))
+        cert = next(tls_dir.glob("phone.example_*.crt"))
+        subject = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-subject", "-nameopt", "RFC2253"
+        ).stdout
+        self.assertIn("CN=phone.example", subject)
         san = run_openssl(
             "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"
         ).stdout
         self.assertIn("DNS:phone.example", san)
         self.assertIn("IP Address:192.168.1.50", san)
         self.assertIn("IP Address:10.0.0.5", san)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_multiple_entries_primary_private_and_all_sans(self) -> None:
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.8", 0)),
+        ]
+        with mock.patch.object(
+            sandbox, "discover_lan_ip", return_value="192.168.1.20"
+        ), mock.patch.object(sandbox.socket, "getaddrinfo", return_value=infos):
+            _ctx, hosts, tls_dir = self.prepare(
+                mode="generate",
+                lan_addresses=["private", "phone.example", "192.168.1.51"],
+            )
+        self.assertEqual(hosts, ["192.168.1.20", "phone.example", "192.168.1.51"])
+        assert tls_dir is not None
+        cert = next(tls_dir.glob("192.168.1.20_*.crt"))
+        subject = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-subject", "-nameopt", "RFC2253"
+        ).stdout
+        self.assertIn("CN=192.168.1.20", subject)
+        san = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"
+        ).stdout
+        self.assertIn("IP Address:192.168.1.20", san)
+        self.assertIn("DNS:phone.example", san)
+        self.assertIn("IP Address:192.168.1.51", san)
+        self.assertNotIn("10.0.0.8", san)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_hostname_primary_is_lowercased(self) -> None:
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.30", 0)),
+        ]
+        with mock.patch.object(sandbox.socket, "getaddrinfo", return_value=infos):
+            _ctx, hosts, tls_dir = self.prepare(
+                mode="generate",
+                lan_addresses=["Phone.Example"],
+            )
+        self.assertEqual(hosts, ["Phone.Example"])
+        assert tls_dir is not None
+        cert = next(tls_dir.glob("phone.example_*.crt"))
+        subject = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-subject", "-nameopt", "RFC2253"
+        ).stdout
+        self.assertIn("CN=phone.example", subject)
+        san = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"
+        ).stdout.lower()
+        self.assertIn("dns:phone.example", san)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_host_override_filename_prefix_and_all_sans(self) -> None:
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.8", 0)),
+        ]
+        with mock.patch.object(sandbox.socket, "getaddrinfo", return_value=infos):
+            _ctx, hosts, tls_dir = self.prepare(
+                mode="generate",
+                lan_addresses=["phone.example", "192.168.1.50", "phone.example"],
+                tls_host_raw="TLS.Example",
+            )
+        self.assertEqual(hosts, ["TLS.Example", "phone.example", "192.168.1.50"])
+        assert tls_dir is not None
+        cert = next(tls_dir.glob("TLS.Example_*.crt"))
+        subject = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-subject", "-nameopt", "RFC2253"
+        ).stdout
+        self.assertIn("CN=TLS.Example", subject)
+        san = run_openssl(
+            "x509", "-in", str(cert), "-noout", "-ext", "subjectAltName"
+        ).stdout
+        self.assertIn("DNS:TLS.Example", san)
+        self.assertIn("DNS:phone.example", san)
+        self.assertIn("IP Address:192.168.1.50", san)
+        self.assertEqual(san.count("DNS:phone.example"), 1)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_regenerates_on_order_change_and_cleans_stale_prefix(self) -> None:
+        _ctx, _hosts, tls_dir = self.prepare(
+            mode="generate",
+            lan_addresses=["192.168.1.50", "192.168.1.51"],
+        )
+        assert tls_dir is not None
+        first_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        _ctx, _hosts, _tls_dir = self.prepare(
+            mode="generate",
+            lan_addresses=["192.168.1.51", "192.168.1.50"],
+        )
+        self.assertFalse(first_cert.exists())
+        self.assertFalse(first_cert.with_suffix(".key").exists())
+        new_cert = next(tls_dir.glob("192.168.1.51_*.crt"))
+        subject = run_openssl(
+            "x509", "-in", str(new_cert), "-noout", "-subject", "-nameopt", "RFC2253"
+        ).stdout
+        self.assertIn("CN=192.168.1.51", subject)
+        san = run_openssl(
+            "x509", "-in", str(new_cert), "-noout", "-ext", "subjectAltName"
+        ).stdout
+        self.assertIn("IP Address:192.168.1.50", san)
+        self.assertIn("IP Address:192.168.1.51", san)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_regenerates_on_san_order_change(self) -> None:
+        _ctx, _hosts, tls_dir = self.prepare(
+            mode="generate",
+            lan_addresses=["192.168.1.50", "192.168.1.51", "192.168.1.52"],
+        )
+        assert tls_dir is not None
+        first_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        inode = first_cert.stat().st_ino
+        _ctx, _hosts, _tls_dir = self.prepare(
+            mode="generate",
+            lan_addresses=["192.168.1.50", "192.168.1.52", "192.168.1.51"],
+        )
+        new_cert = next(tls_dir.glob("192.168.1.50_*.crt"))
+        self.assertNotEqual(new_cert.stat().st_ino, inode)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_generate_regenerates_when_san_set_changes(self) -> None:
+        _ctx, _hosts, tls_dir = self.prepare(
+            mode="generate",
+            lan_addresses=["192.168.1.50"],
+            tls_host_raw="phone.example",
+        )
+        assert tls_dir is not None
+        first_cert = next(tls_dir.glob("phone.example_*.crt"))
+        inode = first_cert.stat().st_ino
+        _ctx, _hosts, _tls_dir = self.prepare(
+            mode="generate",
+            lan_addresses=["192.168.1.50", "192.168.1.51"],
+            tls_host_raw="phone.example",
+        )
+        new_cert = next(tls_dir.glob("phone.example_*.crt"))
+        self.assertNotEqual(new_cert.stat().st_ino, inode)
+        san = run_openssl(
+            "x509", "-in", str(new_cert), "-noout", "-ext", "subjectAltName"
+        ).stdout
+        self.assertIn("IP Address:192.168.1.51", san)
 
 
 class IdentityConfigTest(unittest.TestCase):
@@ -4749,12 +5023,14 @@ class LanAddrTest(unittest.TestCase):
         return owner, bound
 
     def test_default_is_loopback(self) -> None:
-        self.assertEqual(sandbox.DEFAULT_LAN_ADDR, "127.0.0.1")
+        self.assertEqual(sandbox.DEFAULT_LAN_ADDRESSES, ("127.0.0.1",))
         with mock.patch.object(sandbox.socket, "socket") as sock_cls:
             sock_cls.return_value.__enter__.return_value = mock.MagicMock()
-            self.assertEqual(
-                sandbox.resolve_lan_address(sandbox.DEFAULT_LAN_ADDR), "127.0.0.1"
+            resolution = sandbox.resolve_lan_addresses(
+                sandbox.DEFAULT_LAN_ADDRESSES
             )
+            self.assertEqual(resolution.bind_addresses, ("127.0.0.1",))
+            self.assertEqual(resolution.advertised_hosts, ("127.0.0.1",))
             sock_cls.return_value.__enter__.return_value.bind.assert_called_once_with(
                 ("127.0.0.1", 0)
             )
@@ -4764,50 +5040,91 @@ class LanAddrTest(unittest.TestCase):
         with mock.patch.object(sandbox.socket, "socket", owner), mock.patch.object(
             sandbox.socket, "getaddrinfo"
         ) as getaddrinfo:
-            self.assertEqual(
-                sandbox.resolve_lan_address(" 127.0.0.1 "), "127.0.0.1"
+            resolution = sandbox.resolve_lan_addresses(" 127.0.0.1 ")
+        getaddrinfo.assert_not_called()
+        self.assertEqual(resolution.bind_addresses, ("127.0.0.1",))
+        self.assertEqual(resolution.advertised_hosts, ("127.0.0.1",))
+        self.assertEqual(bound, [("127.0.0.1", 0)])
+
+    def test_multiple_ip_literals_are_deduped_in_order(self) -> None:
+        owner, bound = self.fake_bind()
+        with mock.patch.object(sandbox.socket, "socket", owner), mock.patch.object(
+            sandbox.socket, "getaddrinfo"
+        ) as getaddrinfo:
+            resolution = sandbox.resolve_lan_addresses(
+                ["192.168.1.50", "192.168.1.51", "192.168.1.50"]
             )
         getaddrinfo.assert_not_called()
-        self.assertEqual(bound, [("127.0.0.1", 0)])
+        self.assertEqual(
+            resolution.bind_addresses, ("192.168.1.50", "192.168.1.51")
+        )
+        self.assertEqual(
+            resolution.advertised_hosts, ("192.168.1.50", "192.168.1.51")
+        )
+        self.assertEqual(
+            bound, [("192.168.1.50", 0), ("192.168.1.51", 0)]
+        )
 
     def test_private_uses_discovered_lan_ip(self) -> None:
         owner, bound = self.fake_bind()
         with mock.patch.object(
             sandbox, "discover_lan_ip", return_value="192.168.1.20"
         ), mock.patch.object(sandbox.socket, "socket", owner):
-            self.assertEqual(
-                sandbox.resolve_lan_address("private"), "192.168.1.20"
-            )
+            resolution = sandbox.resolve_lan_addresses(["private"])
+        self.assertEqual(resolution.bind_addresses, ("192.168.1.20",))
+        self.assertEqual(resolution.advertised_hosts, ("192.168.1.20",))
         self.assertEqual(bound, [("192.168.1.20", 0)])
+
+    def test_private_plus_explicit_ip_dedupes(self) -> None:
+        owner, bound = self.fake_bind()
+        with mock.patch.object(
+            sandbox, "discover_lan_ip", return_value="192.168.1.20"
+        ), mock.patch.object(sandbox.socket, "socket", owner):
+            resolution = sandbox.resolve_lan_addresses(
+                "private, 192.168.1.21, 192.168.1.20"
+            )
+        self.assertEqual(
+            resolution.bind_addresses, ("192.168.1.20", "192.168.1.21")
+        )
+        self.assertEqual(
+            resolution.advertised_hosts, ("192.168.1.20", "192.168.1.21")
+        )
+        self.assertEqual(
+            bound, [("192.168.1.20", 0), ("192.168.1.21", 0)]
+        )
 
     def test_private_missing_warns_and_fails(self) -> None:
         with mock.patch.object(sandbox, "discover_lan_ip", return_value=None):
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 with self.assertRaises(SystemExit):
-                    sandbox.resolve_lan_address("private")
+                    sandbox.resolve_lan_addresses("private")
         output = stderr.getvalue()
         self.assertIn(
-            "warning: OPENCODE_SANDBOX_PAIRING_LAN_ADDR=private found no private IPv4 LAN address",
+            "warning: OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES=private found no private IPv4 LAN address",
             output,
         )
         self.assertIn("set it explicitly", output)
 
-    def test_hostname_resolves_ipv4(self) -> None:
+    def test_hostname_resolves_all_ipv4_in_order(self) -> None:
         owner, bound = self.fake_bind()
         infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.30", 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.8", 0)),
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.30", 0)),
         ]
         with mock.patch.object(
             sandbox.socket, "getaddrinfo", return_value=infos
         ) as getaddrinfo, mock.patch.object(sandbox.socket, "socket", owner):
-            self.assertEqual(
-                sandbox.resolve_lan_address("phone.example"), "192.168.1.30"
-            )
+            resolution = sandbox.resolve_lan_addresses(["phone.example"])
         getaddrinfo.assert_called_once_with(
             "phone.example", 0, family=socket.AF_INET, type=socket.SOCK_STREAM
         )
-        self.assertEqual(bound, [("192.168.1.30", 0)])
+        self.assertEqual(
+            resolution.bind_addresses, ("192.168.1.30", "10.0.0.8")
+        )
+        self.assertEqual(resolution.advertised_hosts, ("phone.example",))
+        self.assertEqual(bound, [("192.168.1.30", 0), ("10.0.0.8", 0)])
 
     def test_hostname_resolution_failure_warns_and_fails(self) -> None:
         error = socket.gaierror(-2, "Name or service not known")
@@ -4817,15 +5134,15 @@ class LanAddrTest(unittest.TestCase):
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 with self.assertRaises(SystemExit):
-                    sandbox.resolve_lan_address("missing.example")
+                    sandbox.resolve_lan_addresses("missing.example")
         output = stderr.getvalue()
         self.assertIn(
-            "warning: cannot resolve OPENCODE_SANDBOX_PAIRING_LAN_ADDR="
+            "warning: cannot resolve OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES="
             "'missing.example' to an IPv4 address",
             output,
         )
         self.assertIn(
-            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: 'missing.example'", output
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES: 'missing.example'", output
         )
         sock_cls.assert_not_called()
 
@@ -4834,46 +5151,87 @@ class LanAddrTest(unittest.TestCase):
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 with self.assertRaises(SystemExit):
-                    sandbox.resolve_lan_address("no-ipv4.example")
+                    sandbox.resolve_lan_addresses("no-ipv4.example")
         output = stderr.getvalue()
         self.assertIn("resolved to no IPv4 address", output)
         self.assertIn(
-            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: 'no-ipv4.example'", output
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES: 'no-ipv4.example'", output
         )
+
+    def test_malformed_hostname_is_rejected_before_resolution(self) -> None:
+        with mock.patch.object(sandbox.socket, "getaddrinfo") as getaddrinfo:
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with self.assertRaises(SystemExit):
+                    sandbox.resolve_lan_addresses("-bad.example")
+        self.assertIn(
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES: '-bad.example'",
+            stderr.getvalue(),
+        )
+        getaddrinfo.assert_not_called()
 
     def test_ipv6_literal_is_rejected(self) -> None:
         with mock.patch.object(sandbox.socket, "getaddrinfo") as getaddrinfo:
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 with self.assertRaises(SystemExit):
-                    sandbox.resolve_lan_address("::1")
+                    sandbox.resolve_lan_addresses("::1")
         self.assertIn(
-            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: '::1'", stderr.getvalue()
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES: '::1'", stderr.getvalue()
         )
         getaddrinfo.assert_not_called()
 
     def test_empty_value_is_rejected(self) -> None:
+        for value in ("  ", [], [" "], [1], ["127.0.0.1", " "]):
+            with self.subTest(value=value):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit):
+                        sandbox.resolve_lan_addresses(value)  # type: ignore[arg-type]
+                self.assertIn(
+                    "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES",
+                    stderr.getvalue(),
+                )
+
+    def test_wildcard_must_be_sole_entry(self) -> None:
         stderr = io.StringIO()
         with redirect_stderr(stderr):
             with self.assertRaises(SystemExit):
-                sandbox.resolve_lan_address("  ")
-        self.assertIn(
-            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: '  '", stderr.getvalue()
+                sandbox.resolve_lan_addresses(["0.0.0.0", "127.0.0.1"])
+        self.assertIn("0.0.0.0 must be the only entry", stderr.getvalue())
+
+    def test_wildcard_advertises_private_ips(self) -> None:
+        owner, bound = self.fake_bind()
+        with mock.patch.object(
+            sandbox, "lan_pairing_addresses", return_value=["192.168.1.50", "10.0.0.5"]
+        ), mock.patch.object(sandbox.socket, "socket", owner):
+            resolution = sandbox.resolve_lan_addresses(["0.0.0.0"])
+        self.assertEqual(resolution.bind_addresses, ("0.0.0.0",))
+        self.assertEqual(
+            resolution.advertised_hosts, ("192.168.1.50", "10.0.0.5")
         )
+        self.assertEqual(bound, [("0.0.0.0", 0)])
 
     def test_unbindable_address_fails(self) -> None:
+        bound: list[tuple[str, int]] = []
+
+        def fake_bind(addr: tuple[str, int]) -> None:
+            if addr[0] == "192.0.2.1":
+                raise OSError("Cannot assign requested address")
+            bound.append(addr)
+
         sock = mock.MagicMock()
-        sock.bind.side_effect = OSError("Cannot assign requested address")
+        sock.bind.side_effect = fake_bind
         owner = mock.MagicMock()
         owner.return_value.__enter__.return_value = sock
         with mock.patch.object(sandbox.socket, "socket", owner):
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 with self.assertRaises(SystemExit):
-                    sandbox.resolve_lan_address("192.0.2.1")
+                    sandbox.resolve_lan_addresses(["127.0.0.1", "192.0.2.1"])
         output = stderr.getvalue()
         self.assertIn(
-            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDR: '192.0.2.1'", output
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES: '192.0.2.1'", output
         )
         self.assertIn("not bindable", output)
 
@@ -4976,7 +5334,7 @@ class LanAddressTest(unittest.TestCase):
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 with self.assertRaises(SystemExit):
-                    sandbox.resolve_lan_address("private")
+                    sandbox.resolve_lan_addresses("private")
         self.assertIn("found no private IPv4 LAN address", stderr.getvalue())
 
 
@@ -5510,6 +5868,38 @@ class LanRelayTest(unittest.TestCase):
         self.addCleanup(relay.stop)
         with self.assertRaises(RuntimeError):
             relay.start()
+
+    def test_multiple_hosts_share_port_and_forward(self) -> None:
+        relay = sandbox.LanRelay(
+            ["127.0.0.1", "127.0.0.2"],
+            0,
+            self.echo_upstream(),
+            self.root / "lan.log",
+        )
+        relay.start()
+        self.addCleanup(relay.stop)
+        self.assertGreater(relay.port, 0)
+        for host in ("127.0.0.1", "127.0.0.2"):
+            with self.subTest(host=host):
+                with socket.create_connection((host, relay.port), timeout=3) as sock:
+                    sock.settimeout(3)
+                    sock.sendall(b"hello multi")
+                    self.assertEqual(sock.recv(4096), b"hello multi")
+
+    def test_second_bind_failure_releases_first_listener(self) -> None:
+        relay = sandbox.LanRelay(
+            ["127.0.0.1", "192.0.2.1"],
+            0,
+            self.echo_upstream(),
+            self.root / "lan.log",
+        )
+        with self.assertRaises(RuntimeError) as caught:
+            relay.start()
+        self.assertIn("192.0.2.1", str(caught.exception))
+        self.assertGreater(relay.port, 0)
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(probe.close)
+        probe.bind(("127.0.0.1", relay.port))
 
     def test_connection_cap(self) -> None:
         upstream = self.echo_upstream()

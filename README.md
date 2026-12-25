@@ -188,30 +188,34 @@ requires `proxy` mode and the `pasta` backend):
 
 ```sh
 OPENCODE_SANDBOX_PAIRING_MODE=lan \
-  OPENCODE_SANDBOX_PAIRING_LAN_ADDR=private \
+  OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES=private \
   opencode-sandbox run "..."
 
 OPENCODE_SANDBOX_PAIRING_MODE=lan \
-  OPENCODE_SANDBOX_PAIRING_LAN_ADDR=192.168.1.10 \
+  OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES="192.168.1.10 192.168.1.11" \
   OPENCODE_SANDBOX_NETWORK_PORT=42000 \
   OPENCODE_SANDBOX_PAIRING_LAN_CORS="http://192.168.1.50:3000" \
   opencode-sandbox run "..."
 ```
 
-`pairing.lan_addr` accepts an IPv4 literal, `private` (the discovered private
-IPv4 LAN address), or a DNS hostname resolved to an IPv4 address; the default
-is `127.0.0.1`. Resolution failure prints a `warning:` on stderr and exits
-non-zero before the proxy, relay and sandbox start; the resolved address must
+`pairing.lan_addresses` accepts a non-empty list (or one space/comma-separated
+string) of IPv4 literals, `private` (the discovered private IPv4 LAN address),
+or DNS hostnames. Hostnames are resolved to all of their IPv4 addresses; the
+relay binds every resolved address on the same port and advertises the
+configured hostname. `0.0.0.0` is allowed only as the sole entry. The default
+is `[127.0.0.1]`. Resolution failure prints a `warning:` on stderr and exits
+non-zero before the proxy, relay and sandbox start; every resolved address must
 also pass a bindability probe. The port comes from
 `OPENCODE_SANDBOX_NETWORK_PORT` / `network.port` or is auto-claimed.
 
-The launcher prints the stable `LAN: http://<ip>:<port>` URL (or `https://`
-when `pairing.tls` is enabled). Inside the sandboxed opencode TUI invoke
-`/terminal` and run `opencode pair --url http://<lan_addr>:<port>` to pair (use
-`https://...` with TLS). Without TLS, LAN traffic is plain HTTP protected only
-by the sandbox password (sniffable on the network); the relay only forwards to
-the fixed sandbox port and does not widen egress. `pairing.lan_addr: private`
-is dynamic and never written back to YAML.
+The launcher prints the stable `LAN: http://<host>:<port>` URLs (or `https://`
+when `pairing.tls` is enabled) for every configured entry in order. Inside the
+sandboxed opencode TUI invoke `/terminal` and run
+`opencode pair --url http://<lan_address>:<port>` to pair (use `https://...`
+with TLS). Without TLS, LAN traffic is plain HTTP protected only by the sandbox
+password (sniffable on the network); the relay only forwards to the fixed
+sandbox port and does not widen egress. `pairing.lan_addresses: private` is
+dynamic and never written back to YAML.
 
 #### LAN TLS (`pairing.tls`)
 
@@ -224,14 +228,15 @@ pairing:
   tls:
     mode: generate        # off (default) | generate | on
     host: ""              # optional hostname/IP override; mandatory for
-                          # generate with lan_addr: 0.0.0.0
+                          # generate with lan_addresses: 0.0.0.0
     cert: ""              # mode=on only; leaf or fullchain PEM
     key: ""               # mode=on only
 ```
 
 Or via env: `OPENCODE_SANDBOX_PAIRING_TLS_MODE`, `..._HOST`, `..._CERT`,
 `..._KEY`. `mode: generate` needs `openssl` and writes a self-signed EC P-384
-certificate (CN/SAN for the effective host, one-year validity) to
+certificate (CN = `host` or the first `lan_addresses` entry, SAN covering all
+configured entries plus `host`, one-year validity; file-name prefix = CN) to
 `~/.local/state/opencode-sandbox/project/<project.key>/tls/` (`.../tls/` for
 shared identity), reusing a valid unexpired matching pair and regenerating on
 expiry or identity change. `mode: on` loads the supplied cert/key and fails
@@ -301,8 +306,9 @@ confidentiality boundary:
 - LAN access is plain HTTP with Basic auth unless `pairing.tls` is enabled: the
   password and session data are sniffable by anyone on the same network, and
   `0.0.0.0` exposes on every interface. The relay forwards only to the fixed
-  sandbox port, so it does not widen egress. Prefer `pairing.lan_addr: private`
-  or an explicit LAN address, and enable `pairing.tls` on untrusted networks.
+  sandbox port, so it does not widen egress. Prefer
+  `pairing.lan_addresses: private` or an explicit LAN address, and enable
+  `pairing.tls` on untrusted networks.
   Generated certificates and supplied cert/key stay host-side and are never
   bound into the sandbox; generated project TLS directories are masked out of
   the sandbox state bind.

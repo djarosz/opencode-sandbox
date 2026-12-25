@@ -125,23 +125,27 @@ pairing:
   #                     backend. Plain HTTP unless pairing.tls is enabled;
   #                     protected only by the sandbox password. Pair inside
   #                     the TUI via /terminal:
-  #                     `opencode pair --url http://<lan_addr>:<port>` (or
+  #                     `opencode pair --url http://<lan_address>:<port>` (or
   #                     `https://...` with TLS).
   #   Default: off
   #   Env:     OPENCODE_SANDBOX_PAIRING_MODE
   mode: off
 
-  # LAN bind address for pairing.mode: lan.
-  #   Values:  <ipv4> | private | <hostname>
-  #            IPv4 literal  - used directly
+  # LAN bind addresses for pairing.mode: lan. All resolved IPv4 addresses are
+  # bound on the same port and served by the LAN relay.
+  #   Values:  non-empty list of <ipv4> | private | <hostname>, or one
+  #            space/comma-separated string
+  #            IPv4 literal  - used directly (0.0.0.0 only as the sole entry)
   #            private       - discovered private IPv4 LAN address (never
   #                            written back to YAML)
-  #            hostname      - DNS-resolved to an IPv4 address
-  #   The resolved address must pass a bindability probe; resolution failure
+  #            hostname      - DNS-resolved to all of its IPv4 addresses; the
+  #                            hostname is advertised while each IPv4 is bound
+  #   Every resolved address must pass a bindability probe; resolution failure
   #   prints a warning on stderr and exits non-zero before startup.
-  #   Default: 127.0.0.1 (loopback only; not reachable from LAN clients)
-  #   Env:     OPENCODE_SANDBOX_PAIRING_LAN_ADDR
-  lan_addr: 127.0.0.1
+  #   Default: [127.0.0.1] (loopback only; not reachable from LAN clients)
+  #   Env:     OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES
+  lan_addresses:
+    - 127.0.0.1
 
   # CORS origins allowed for browser clients on the LAN (the opencode service
   # config requires an array). No paths or credentials. Use https:// origins
@@ -165,11 +169,11 @@ pairing:
     #   Env:     OPENCODE_SANDBOX_PAIRING_TLS_MODE
     mode: off
 
-    # Hostname/IP override for the advertised https:// URL and generated
-    # certificate CN/SAN. Optional except mode=generate with
-    # pairing.lan_addr=0.0.0.0, where it is mandatory.
+    # Hostname/IP override for the primary advertised https:// URL and the
+    # generated certificate CN/file-name prefix/SAN. Optional except
+    # mode=generate with pairing.lan_addresses=0.0.0.0, where it is mandatory.
     #   Values:  IP literal or DNS hostname
-    #   Default: "" (use pairing.lan_addr / the resolved LAN IP)
+    #   Default: "" (use the first pairing.lan_addresses entry / resolved LAN IP)
     #   Env:     OPENCODE_SANDBOX_PAIRING_TLS_HOST
     host: ""
 
