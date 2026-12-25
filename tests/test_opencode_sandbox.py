@@ -1428,7 +1428,7 @@ class PairingModeTest(unittest.TestCase):
             self.assertEqual(sandbox.selected_pairing_mode(), "off")
 
     def test_valid_modes(self) -> None:
-        for value in ("off", "remote", "lan"):
+        for value in ("off", "remote", "lan", "both"):
             with self.subTest(value=value):
                 with mock.patch.dict(
                     os.environ, {"OPENCODE_SANDBOX_PAIRING_MODE": value}, clear=True
@@ -1447,6 +1447,9 @@ class PairingModeTest(unittest.TestCase):
                             sandbox.selected_pairing_mode()
                     self.assertIn(
                         "invalid OPENCODE_SANDBOX_PAIRING_MODE", stderr.getvalue()
+                    )
+                    self.assertIn(
+                        "expected off|remote|lan|both", stderr.getvalue()
                     )
 
     def test_extend_allow_hosts_appends_and_deduplicates(self) -> None:
@@ -1650,6 +1653,51 @@ class PairingModeTest(unittest.TestCase):
 
             self.assertEqual(bind, ["--bind", str(dest), str(src)])
             self.assertTrue((dest / "service.json").is_file())
+
+    def test_setup_remote_pair_config_forwards_cors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "config"
+            src.mkdir()
+            (src / "opencode.json").write_text("{}", encoding="utf-8")
+            dest = root / "copy"
+            cors = ["http://192.168.1.50:3000"]
+
+            sandbox.setup_remote_pair_config(
+                src,
+                dest,
+                4545,
+                password="a" * 64,
+                remote_route="abc123",
+                remote_accepted=True,
+                cors=cors,
+            )
+
+            data = json.loads((dest / "service.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                data,
+                {
+                    "password": "a" * 64,
+                    "port": 4545,
+                    "remote": {"route": "abc123"},
+                    "remoteAccepted": True,
+                    "cors": cors,
+                },
+            )
+
+            remote_dest = root / "remote-copy"
+            sandbox.setup_remote_pair_config(
+                src,
+                remote_dest,
+                4545,
+                password="b" * 64,
+                remote_route="def456",
+                remote_accepted=True,
+            )
+            remote_data = json.loads(
+                (remote_dest / "service.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn("cors", remote_data)
 
     def test_sweep_stale_dirs_removes_only_old_matching(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2239,6 +2287,37 @@ class SandboxConfigTest(unittest.TestCase):
             sandbox.split_patterns(values["network.allow_hosts"]),
             sandbox.split_patterns(sandbox.DEFAULT_ALLOW_HOSTS),
         )
+        self.assertIn("mode: off", sample.read_text(encoding="utf-8"))
+        self.assertIn("both", sample.read_text(encoding="utf-8"))
+
+    def test_pairing_mode_both_from_yaml_and_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            project = root / "project"
+            project.mkdir()
+            self.write_file(
+                project / "opencode-sandbox.yaml",
+                "pairing:\n  mode: both\n",
+            )
+            self.assertEqual(
+                sandbox.load_sandbox_config(project, home),
+                {"pairing.mode": "both"},
+            )
+            with mock.patch.dict(sandbox.os.environ, {}, clear=True):
+                sandbox.apply_sandbox_config(project, home)
+                self.assertEqual(
+                    sandbox.os.environ["OPENCODE_SANDBOX_PAIRING_MODE"], "both"
+                )
+            with mock.patch.dict(
+                sandbox.os.environ,
+                {"OPENCODE_SANDBOX_PAIRING_MODE": "lan"},
+                clear=True,
+            ):
+                sandbox.apply_sandbox_config(project, home)
+                self.assertEqual(
+                    sandbox.os.environ["OPENCODE_SANDBOX_PAIRING_MODE"], "lan"
+                )
 
     def test_nested_tls_config_parses_and_flattens(self) -> None:
         text = (
@@ -2664,6 +2743,10 @@ for index, arg in enumerate(args):
         source, destination = args[index + 1], args[index + 2]
         if destination.endswith("/service.json"):
             shutil.copyfile(source, os.environ["SERVICE_OUT"])
+        elif "/config-" in source:
+            service = os.path.join(source, "service.json")
+            if os.path.isfile(service):
+                shutil.copyfile(service, os.environ["SERVICE_OUT"])
 if "--json-status-fd" in args:
     fd = int(args[args.index("--json-status-fd") + 1])
     os.write(fd, b'{{"child-pid": 4242}}\\n')
@@ -3527,6 +3610,38 @@ class CliBehaviourTest(unittest.TestCase):
         self.assert_dies(
             result, "invalid OPENCODE_SANDBOX_PAIRING_MODE: 'bogus'"
         )
+        self.assertIn("expected off|remote|lan|both", result.stderr)
+
+    def test_both_requires_proxy_mode(self) -> None:
+        for mode in ("offline", "host"):
+            with self.subTest(mode=mode):
+                result = self.run_script(
+                    env={
+                        "OPENCODE_SANDBOX_NETWORK_MODE": mode,
+                        "OPENCODE_SANDBOX_PAIRING_MODE": "both",
+                    }
+                )
+                self.assert_dies(
+                    result,
+                    "pairing.mode=both requires "
+                    "OPENCODE_SANDBOX_NETWORK_MODE=proxy",
+                )
+
+    def test_both_requires_the_pasta_backend(self) -> None:
+        self.install_slirp_stub()
+        result = self.run_script(
+            env={
+                "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
+                "OPENCODE_SANDBOX_NETWORK_BACKEND": "slirp4netns",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "both",
+                "PATH": str(self.stub_bin),
+            }
+        )
+        self.assert_dies(
+            result,
+            "pairing.mode=both requires "
+            "OPENCODE_SANDBOX_NETWORK_MODE=proxy",
+        )
 
     def test_lan_settings_are_ignored_when_pairing_off(self) -> None:
         result = self.run_offline_with_stub(
@@ -4003,6 +4118,9 @@ class LanRunWiringTest(unittest.TestCase):
         self.assertEqual(identity.stat().st_mode & 0o777, 0o700)
         state = json.loads((identity / "service.json").read_text(encoding="utf-8"))
         self.assertEqual(state["password"], data["password"])
+        self.assertNotIn("remote", state)
+        self.assertFalse((identity / "opentunnel").exists())
+        self.assertFalse(any(str(identity / "opentunnel") in arg for arg in args))
         self.assertRegex(data["password"], r"^[0-9a-f]{64}$")
         # The explicit env port must not be claimed into the project file.
         self.assertFalse((self.project / "opencode-sandbox.yaml").exists())
@@ -4109,14 +4227,14 @@ class LanRunWiringTest(unittest.TestCase):
         self.assertEqual(data["port"], port)
 
     def run_lan(
-        self, extra_env: dict[str, str]
+        self, extra_env: dict[str, str], *, mode: str = "lan"
     ) -> subprocess.CompletedProcess[str]:
         env = {
             "HOME": str(self.home),
             "PATH": str(self.bin),
             "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
             "OPENCODE_SANDBOX_NETWORK_BACKEND": "pasta",
-            "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
+            "OPENCODE_SANDBOX_PAIRING_MODE": mode,
             "OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES": "127.0.0.1",
             "BWRAP_ARGV_OUT": str(self.argv_file),
             "SERVICE_OUT": str(self.service_out),
@@ -4130,6 +4248,171 @@ class LanRunWiringTest(unittest.TestCase):
             text=True,
             timeout=60,
         )
+
+    def test_both_run_exposes_remote_and_lan_with_one_identity(self) -> None:
+        port = self.free_port()
+        pasta_argv = self.root / "pasta-argv.txt"
+        env = {
+            "OPENCODE_SANDBOX_PROJECT_KEY": "both-key",
+            "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
+            "OPENCODE_SANDBOX_PAIRING_LAN_CORS": "http://192.168.1.50:3000",
+            "PASTA_ARGV_OUT": str(pasta_argv),
+        }
+        result = self.run_lan(env, mode="both")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "warning: OPENCODE_SANDBOX_PAIRING_MODE=both is enabled",
+            result.stderr,
+        )
+        self.assertIn("OpenTunnel", result.stderr)
+        self.assertIn("host LAN relay", result.stderr)
+        self.assertIn(f"LAN: http://127.0.0.1:{port}", result.stderr)
+        self.assertNotIn("Pairing link", result.stderr)
+        self.assertNotIn("Pairing QR", result.stderr)
+
+        data = json.loads(self.service_out.read_text(encoding="utf-8"))
+        self.assertEqual(data["port"], port)
+        self.assertEqual(data["cors"], ["http://192.168.1.50:3000"])
+        self.assertRegex(data["password"], r"^[0-9a-f]{64}$")
+        self.assertRegex(data["remote"]["route"], r"^[0-9a-f]{16}$")
+        self.assertIs(data["remoteAccepted"], True)
+        self.assertNotIn("hostname", data)
+
+        instance = self.home / ".local/state/opencode-sandbox/project/both-key"
+        identity = instance / "identity"
+        self.assertEqual(identity.stat().st_mode & 0o777, 0o700)
+        state = json.loads((identity / "service.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["password"], data["password"])
+        self.assertEqual(state["remote"], {"route": data["remote"]["route"]})
+        self.assertIs(state["remoteAccepted"], True)
+        self.assertTrue((identity / "opentunnel").is_dir())
+
+        args = self.argv_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--unshare-net", args)
+        config = str(self.home / ".config/opencode")
+        self.assertNotIn(
+            ["--ro-bind", config, config],
+            [args[i : i + 3] for i in range(len(args) - 2)],
+        )
+        self.assertTrue(
+            any(
+                args[i] == "--bind"
+                and args[i + 2] == config
+                and Path(args[i + 1]).name.startswith("config-")
+                for i in range(len(args) - 2)
+            ),
+            args,
+        )
+        self.assertTrue(
+            any(
+                args[i] == "--bind"
+                and args[i + 1] == str(identity / "opentunnel")
+                and args[i + 2] == str(self.home / ".local/share/opentunnel")
+                for i in range(len(args) - 2)
+            ),
+            args,
+        )
+        pasta_args = pasta_argv.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--host-lo-to-ns-lo", pasta_args)
+        self.assertNotEqual(pasta_args[pasta_args.index("-t") + 1], "none")
+
+        # The per-run config copy is removed in cleanup; identity survives.
+        self.assertEqual(list((instance / "state").glob("config-*")), [])
+        self.assertTrue((instance / "proxy/sandbox-proxy.log").is_file())
+        self.assertTrue((instance / "proxy/lan-relay.log").is_file())
+
+        second = self.run_lan(env, mode="both")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        data2 = json.loads(self.service_out.read_text(encoding="utf-8"))
+        self.assertEqual(data2["password"], data["password"])
+        self.assertEqual(data2["remote"]["route"], data["remote"]["route"])
+        self.assertEqual(data2["port"], port)
+
+    @unittest.skipUnless(openssl_path(), "openssl not installed")
+    def test_both_tls_generate_serves_https_with_host_only_pair(self) -> None:
+        os.symlink(openssl_path(), self.bin / "openssl")
+        port = self.free_port()
+        result = self.run_lan(
+            {
+                "OPENCODE_SANDBOX_PROJECT_KEY": "both-tls",
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
+                "OPENCODE_SANDBOX_PAIRING_TLS_MODE": "generate",
+            },
+            mode="both",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"LAN: https://127.0.0.1:{port}", result.stderr)
+        data = json.loads(self.service_out.read_text(encoding="utf-8"))
+        self.assertIn("remote", data)
+        tls_dir = (
+            self.home / ".local/state/opencode-sandbox/project/both-tls/tls"
+        )
+        self.assertEqual(tls_dir.stat().st_mode & 0o777, 0o700)
+        certs = sorted(tls_dir.glob("127.0.0.1_*.crt"))
+        self.assertEqual(len(certs), 1, list(tls_dir.iterdir()))
+        args = self.argv_file.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn(str(tls_dir), args)
+
+    def test_both_tls_on_requires_cert_and_key_before_bwrap(self) -> None:
+        result = self.run_lan(
+            {"OPENCODE_SANDBOX_PAIRING_TLS_MODE": "on"}, mode="both"
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("pairing.tls.mode=on requires", result.stderr)
+        self.assertFalse(self.argv_file.exists())
+
+    def test_both_identity_off_warns_and_skips_persistence(self) -> None:
+        port = self.free_port()
+        result = self.run_lan(
+            {
+                "OPENCODE_SANDBOX_PROJECT_KEY": "both-nopersist",
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(port),
+                "OPENCODE_SANDBOX_PROJECT_IDENTITY": "off",
+            },
+            mode="both",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("clients cannot reconnect", result.stderr)
+        self.assertIn("identity persistence is disabled", result.stderr)
+        self.assertIn(
+            "warning: OPENCODE_SANDBOX_PAIRING_MODE=both is enabled",
+            result.stderr,
+        )
+        self.assertIn(f"LAN: http://127.0.0.1:{port}", result.stderr)
+        data = json.loads(self.service_out.read_text(encoding="utf-8"))
+        self.assertRegex(data["password"], r"^[0-9a-f]{64}$")
+        self.assertRegex(data["remote"]["route"], r"^[0-9a-f]{16}$")
+        identity = (
+            self.home
+            / ".local/state/opencode-sandbox/project/both-nopersist/identity"
+        )
+        self.assertFalse(identity.exists())
+
+    def test_both_rejects_invalid_lan_cors_before_bwrap(self) -> None:
+        result = self.run_lan(
+            {
+                "OPENCODE_SANDBOX_PAIRING_LAN_CORS": "not-an-origin",
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(self.free_port()),
+            },
+            mode="both",
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("invalid OPENCODE_SANDBOX_PAIRING_LAN_CORS", result.stderr)
+        self.assertFalse(self.argv_file.exists())
+
+    def test_both_rejects_unbindable_lan_address_before_bwrap(self) -> None:
+        result = self.run_lan(
+            {
+                "OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES": "192.0.2.1",
+                "OPENCODE_SANDBOX_NETWORK_PORT": str(self.free_port()),
+            },
+            mode="both",
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(
+            "invalid OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES", result.stderr
+        )
+        self.assertFalse(self.argv_file.exists())
 
     def test_lan_tls_off_ignores_invalid_tls_params(self) -> None:
         port = self.free_port()
@@ -4199,6 +4482,170 @@ class LanRunWiringTest(unittest.TestCase):
         args = self.argv_file.read_text(encoding="utf-8").splitlines()
         # Generated TLS is host-only: it never appears in the sandbox argv.
         self.assertNotIn(str(tls_dir), args)
+
+
+class MainModeWiringTest(unittest.TestCase):
+    """In-process main() wiring checks for pairing modes (mocked services)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for name in ("opencode", "bwrap", "pasta"):
+            path = self.bin / name
+            path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            path.chmod(0o755)
+        old_cwd = os.getcwd()
+        os.chdir(self.project)
+        self.addCleanup(os.chdir, old_cwd)
+
+    def run_main(
+        self,
+        extra_env: dict[str, str],
+        *,
+        tls_context: object | None = None,
+    ) -> tuple[int, str, list[object], list[object]]:
+        proxy_instances: list[object] = []
+        relay_instances: list[object] = []
+
+        class FakeProxy:
+            def __init__(self, host, port, patterns, log_path):
+                self.patterns = list(patterns)
+                self.log_path = log_path
+                self.port = 43125
+                proxy_instances.append(self)
+
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+        class FakeRelay:
+            def __init__(
+                self,
+                addresses,
+                sandbox_port,
+                publish_port,
+                log_path,
+                ssl_context=None,
+            ):
+                self.addresses = list(addresses)
+                self.sandbox_port = sandbox_port
+                self.publish_port = publish_port
+                self.ssl_context = ssl_context
+                self.started = False
+                self.stopped = False
+                relay_instances.append(self)
+
+            def start(self) -> None:
+                self.started = True
+
+            def stop(self) -> None:
+                self.stopped = True
+
+        def fake_run_bwrap_proxy(
+            _bwrap_args, pass_fds, status_r, status_w, **_kwargs
+        ):
+            for fd in (status_r, status_w):
+                if isinstance(fd, int) and fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            return 0
+
+        env = {
+            "HOME": str(self.home),
+            "PATH": str(self.bin),
+            "OPENCODE_SANDBOX_NETWORK_MODE": "proxy",
+            "OPENCODE_SANDBOX_NETWORK_BACKEND": "pasta",
+            "OPENCODE_SANDBOX_NETWORK_PORT": "43123",
+            "OPENCODE_SANDBOX_PROJECT_KEY": "main-wire",
+            "OPENCODE_SANDBOX_RUNTIME_SECCOMP": "0",
+        }
+        env.update(extra_env)
+        home = self.home
+        patches = [
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(sandbox, "HOME", home),
+            mock.patch.object(sandbox, "CONFIG_DIR", home / ".config/opencode"),
+            mock.patch.object(sandbox, "SHARE_DIR", home / ".local/share/opencode"),
+            mock.patch.object(sandbox, "STATE_DIR", home / ".local/state/opencode"),
+            mock.patch.object(sandbox, "CACHE_DIR", home / ".cache/opencode"),
+            mock.patch.object(
+                sandbox,
+                "SANDBOX_ROOT",
+                home / ".local/state/opencode-sandbox",
+            ),
+            mock.patch.object(sandbox, "SandboxProxy", FakeProxy),
+            mock.patch.object(sandbox, "LanRelay", FakeRelay),
+            mock.patch.object(
+                sandbox, "run_bwrap_proxy", side_effect=fake_run_bwrap_proxy
+            ),
+            mock.patch.object(sandbox, "pick_port", return_value=43124),
+        ]
+        if tls_context is not None:
+            patches.append(
+                mock.patch.object(
+                    sandbox,
+                    "prepare_lan_tls",
+                    return_value=(tls_context, ["127.0.0.1"], None),
+                )
+            )
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc = sandbox.main()
+        return rc, stderr.getvalue(), proxy_instances, relay_instances
+
+    def test_both_extends_allowlist_and_starts_relay_with_tls_context(self) -> None:
+        sentinel = object()
+        rc, stderr, proxies, relays = self.run_main(
+            {"OPENCODE_SANDBOX_PAIRING_MODE": "both"},
+            tls_context=sentinel,
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(len(proxies), 1)
+        for host in sandbox.split_patterns(sandbox.REMOTE_PAIR_ALLOW_HOSTS):
+            self.assertIn(host, proxies[0].patterns)  # type: ignore[attr-defined]
+        self.assertEqual(len(relays), 1)
+        self.assertIs(relays[0].ssl_context, sentinel)  # type: ignore[attr-defined]
+        self.assertTrue(relays[0].started)  # type: ignore[attr-defined]
+        self.assertTrue(relays[0].stopped)  # type: ignore[attr-defined]
+        self.assertIn("LAN: https://127.0.0.1:43123", stderr)
+
+    def test_lan_does_not_extend_remote_allowlist(self) -> None:
+        rc, stderr, proxies, relays = self.run_main(
+            {
+                "OPENCODE_SANDBOX_PAIRING_MODE": "lan",
+                "OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES": "127.0.0.1",
+            }
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(len(proxies), 1)
+        patterns = proxies[0].patterns  # type: ignore[attr-defined]
+        self.assertNotIn("opentunnel.xyz", patterns)
+        self.assertNotIn("*.opentunnel.xyz", patterns)
+        self.assertEqual(len(relays), 1)
+        self.assertIsNone(relays[0].ssl_context)  # type: ignore[attr-defined]
+
+    def test_remote_extends_allowlist_without_lan_relay(self) -> None:
+        rc, stderr, proxies, relays = self.run_main(
+            {"OPENCODE_SANDBOX_PAIRING_MODE": "remote"}
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(len(proxies), 1)
+        for host in sandbox.split_patterns(sandbox.REMOTE_PAIR_ALLOW_HOSTS):
+            self.assertIn(host, proxies[0].patterns)  # type: ignore[attr-defined]
+        self.assertEqual(relays, [])
 
 
 class LanTlsTest(unittest.TestCase):
@@ -6191,6 +6638,19 @@ class PersistentRunTest(unittest.TestCase):
         # The same route label is reused on the next run.
         self.assertEqual(self.run_script(env).returncode, 0)
         self.assertEqual(self.read_service()["remote"], {"route": route})
+
+    def test_remote_run_ignores_lan_cors(self) -> None:
+        result = self.run_script(
+            {
+                "OPENCODE_SANDBOX_PROJECT_KEY": "remote-cors",
+                "OPENCODE_SANDBOX_PAIRING_MODE": "remote",
+                "OPENCODE_SANDBOX_PAIRING_LAN_CORS": "http://192.168.1.50:3000",
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = self.read_service()
+        self.assertIn("remote", data)
+        self.assertNotIn("cors", data)
 
     def test_legacy_hostname_route_is_replaced(self) -> None:
         identity = (

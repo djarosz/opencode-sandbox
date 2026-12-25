@@ -99,7 +99,8 @@ Environment variables:
       into the sandbox; only the OpenTunnel keys are exposed there.
   OPENCODE_SANDBOX_PAIRING_LAN_CORS
       Space- or comma-separated http(s) origins allowed for browser clients on
-      the LAN (written as the service config `cors` array). Empty by default.
+      the LAN (pairing.mode=lan or both; written as the service config `cors`
+      array). Empty by default.
   OPENCODE_SANDBOX_PAIRING_TLS_MODE
       TLS termination at the host-side LAN relay (pairing.mode=lan or both):
         off      - plain HTTP (default)
