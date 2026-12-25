@@ -425,9 +425,19 @@ python3 -m unittest discover -s tests
 # Subset by class name
 python3 -m unittest discover -s tests -v -k Proxy
 
+# Subset by file
+python3 -m unittest discover -s tests -p 'test_pairing_lan.py' -v
+
 # End-to-end through real bwrap/pasta with a stub `opencode` (opt-in)
 OPENCODE_SANDBOX_E2E=1 python3 -m unittest discover -s tests -v
 ```
+
+Tests are split by domain: `tests/test_allowlist_seccomp.py`,
+`test_process_files.py`, `test_config.py`, `test_bwrap_main.py`,
+`test_proxy_network.py`, `test_pairing_lan.py`, `test_lan_tls.py`,
+`test_identity_state.py`, `test_cli.py`, and `test_e2e.py`. The shared loader,
+helpers and cross-module stubs live in `tests/_support.py`, which is the
+harness, not a test module: it holds no tests and is imported, never discovered.
 
 Tests never write into the repository: every run uses a temporary `HOME`.
 

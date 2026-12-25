@@ -15,7 +15,10 @@ leave the changes in the working tree.
 - `docs/` — feature/refactor specs. Do NOT read anything under `docs/` unless the user explicitly asks for it (this includes `docs/features/*` and any other files there).
 - `opencode-sandbox` — the whole launcher (~4700 lines, executable, extensions-less module).
 - `opencode-sandbox-sample.yaml` — full example config; keep in sync when supported parameters change (pinned by a test).
-- `tests/test_opencode_sandbox.py` — the only test file (`unittest`).
+- `tests/` — test modules split by domain (`_support.py` is the shared
+  harness: sandbox loader, helpers, cross-module stubs; it holds no tests).
+  `unittest` only; add cases to the domain module for the feature (see the
+  class-to-module mapping in `docs/features/test-suite-split.md`).
 - `requirements-dev.txt` — pip-installable tools used by the OpenCode reviewer agents (`ruff`, `mypy`, `bandit`, `pip-audit`, `semgrep`); install into `.venv`.
 - `README.md` — landing page: overview, usage, env table, security model.
 - `LICENSE` — MIT (Copyright (c) 2026 Dawid Jarosz).
@@ -54,7 +57,9 @@ If a repo-local `.venv/` exists (see `README.md` → Testing), use it as the Pyt
 
 ## Change checklist
 1. Edit `opencode-sandbox`; keep it stdlib-only and a single file.
-2. Add/adjust a `unittest` case in `tests/test_opencode_sandbox.py` (pin intentional behaviour; use `expectedFailure` only for tracked defects).
+2. Add/adjust a `unittest` case in the matching domain module under `tests/`
+   (see `docs/features/test-suite-split.md` §4; pin intentional behaviour; use
+   `expectedFailure` only for tracked defects).
 3. Run the tests (see `README.md` → Testing); optionally the E2E suite for sandbox/runtime paths.
 4. If you add/rename an env var or supported config parameter, update the
    module docstring env/config list, `README.md` → Configuration, and
