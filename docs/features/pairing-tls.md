@@ -1,5 +1,8 @@
 # LAN pairing TLS (`pairing.tls`)
 
+> Note: `pairing.mode: both` also enables the LAN relay and `pairing.tls` for
+> it; see `docs/features/pairing-both.md`.
+
 Status: **implemented**
 Audience: coding agents implementing the feature and reviewers checking config,
 TLS and state-layout behaviour.
@@ -70,15 +73,16 @@ default). Unknown groups/keys, wrong types and malformed YAML remain fatal.
   certificate CN/SAN. `openssl` is required when generation/selection runs.
 - `mode=on`: `cert` and `key` must both be given, non-empty, readable and a
   valid matching cert/key pair when the LAN relay is active. They are ignored
-  when `pairing.mode != lan` (no error for missing params outside LAN mode).
+  when `pairing.mode` is neither `lan` nor `both` (no error for missing params
+  outside LAN modes).
 - `cert` may contain a leaf certificate followed by intermediate/CA certificates
   (fullchain PEM). Pass the whole file to `SSLContext.load_cert_chain()` so the
   fullchain is presented in the TLS handshake.
 - Paths for `cert`/`key`: expand `~`; resolve relative paths from the launcher's
   working/project directory.
 - `pairing.tls.host` accepts an IP literal or a valid DNS hostname.
-- TLS settings are only active when `pairing.mode=lan` (the only mode that
-  starts `LanRelay`).
+- TLS settings are only active when `pairing.mode` is `lan` or `both` (the
+  modes that start `LanRelay`).
 
 ---
 
@@ -231,8 +235,9 @@ the new `projects/<project.key>` path.
 - TLS helpers: resolve effective host, select/load/generate certificate pairs,
   openssl invocation (P-384, CN/SAN, `-days 365`, `YYYYMMDD` expiry check),
   private-dir/file permissions, cleanup of expired/mismatched pairs.
-- Runtime wiring: only when `pairing.mode=lan`; construct `SSLContext` or
-  generated pair before starting `LanRelay`; pass to `LanRelay`.
+- Runtime wiring: only when `pairing.mode` is `lan` or `both`; construct
+  `SSLContext` or generated pair before starting `LanRelay`; pass to
+  `LanRelay`.
 - Output/docs: `print_lan_pairing` scheme and host, module docstring, README,
   `opencode-sandbox-sample.yaml`.
 - State layout: `projects/<project.key>` path change and reserved names.
@@ -245,7 +250,8 @@ the new `projects/<project.key>` path.
   errors, unknown nested keys, precedence).
 - `mode=off` ignores invalid `cert`/`key`/`host` paths.
 - `mode=on` requires `cert`+`key` when LAN is active; missing params ignored
-  when `pairing.mode != lan`; fullchain PEM loads and handshake presents chain.
+  when `pairing.mode` is not `lan`/`both`; fullchain PEM loads and handshake
+  presents chain.
 - `mode=generate`:
   - `openssl` missing fails closed.
   - P-384, CN/host override, SAN for DNS/IP, one-year validity, `YYYYMMDD` name.

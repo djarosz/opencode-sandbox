@@ -11,8 +11,8 @@ Run the [opencode](https://opencode.ai) CLI inside a [bubblewrap](https://github
 - **Single file, no packaging.** The `opencode-sandbox` script *is* the product — stdlib-only Python 3, no installer, no build step.
 - **Network isolation in three modes.** `proxy` (allowlisted `CONNECT` proxy, default), `offline` (loopback only), or `host` (legacy, shared network).
 - **Host allowlist.** Exact hosts and `*.domain` wildcards, enforced by a host-side asyncio proxy. Even allowlisted names are refused if they resolve to private/reserved ranges.
-- **Persistent remote/LAN endpoints.** Optionally keep the sandbox password, OpenTunnel identity/route and LAN address across runs (`project.identity: project|shared`) with `pairing.mode: remote|lan`, so paired clients reconnect. Pairing modes are opt-in and mutually exclusive; a plain run (`pairing.mode: off`) still has no inbound listener.
-- **LAN TLS.** Optional TLS termination at the host-side LAN relay (`pairing.tls.mode: off|generate|on`) keeps the LAN password and traffic off plain HTTP. Generated self-signed certificates are host-only (`project/<key>/tls/`); user-supplied cert/key are never bound into the sandbox.
+- **Persistent remote/LAN endpoints.** Optionally keep the sandbox password, OpenTunnel identity/route and LAN endpoint across runs (`project.identity: project|shared`) with `pairing.mode: remote|lan|both`, so paired clients reconnect. `remote` and `lan` are mutually exclusive; `both` enables both surfaces in one run with one identity/password/port. Pairing modes are opt-in, and a plain run (`pairing.mode: off`) still has no inbound listener.
+- **LAN TLS.** Optional TLS termination at the host-side LAN relay (`pairing.tls.mode: off|generate|on`, for the LAN side in `pairing.mode: lan` or `both`) keeps the LAN password and traffic off plain HTTP. Generated self-signed certificates are host-only (`project/<key>/tls/`); user-supplied cert/key are never bound into the sandbox.
 - **Transport backends.** `pasta` (splice-only, egress limited to the proxy) by default; `slirp4netns` as an opt-in fallback with an automatic nftables egress lock when `nft`/`nsenter` are present.
 - **Defense in depth.** A hand-built seccomp BPF filter passed to `bwrap --seccomp` (toggle with `OPENCODE_SANDBOX_RUNTIME_SECCOMP=0`).
 - **Tidy isolation.** Read-only `~/.config/opencode`, cleared environment, `O_NOFOLLOW` + `0600`/`0700` files, PID-suffixed per-run state so concurrent launches don't clash, and stale-artifact sweeping for SIGKILL debris.
@@ -80,7 +80,7 @@ flowchart TB
  |    shared/{identity,tls}                       |
  +------------------------------------------------+
 
-  opt-in only: pairing.mode remote/lan; "slirp4netns" backend can also
+  opt-in only: pairing.mode remote/lan/both; "slirp4netns" backend can also
   NAT directly to the internet unless the nftables egress filter is installed.
 ```
 
@@ -172,7 +172,7 @@ When enabled, the launcher injects a stable remote route label into the
 sandbox `service.json`, so the server establishes the tunnel on startup. No
 pairing link, code or QR file is created host-side: inside the sandboxed
 opencode TUI invoke `/terminal` and run `opencode pair --remote` (use
-`opencode pair --url <lan_url>` for LAN).
+`opencode pair --url <lan_url>` for LAN or `both`).
 
 By default (`project.identity: project`) the sandbox password, the OpenTunnel identity
 and the route label persist across runs, so a paired client reconnects without
@@ -240,8 +240,29 @@ configured entries plus `host`, one-year validity; file-name prefix = CN) to
 `~/.local/state/opencode-sandbox/project/<project.key>/tls/` (`.../tls/` for
 shared identity), reusing a valid unexpired matching pair and regenerating on
 expiry or identity change. `mode: on` loads the supplied cert/key and fails
-closed when missing or mismatched (only when `pairing.mode: lan`). TLS is off
-by default; `host`/`cert`/`key` are ignored when `mode: off`.
+closed when missing or mismatched (only when `pairing.mode` is `lan` or
+`both`). TLS is off by default; `host`/`cert`/`key` are ignored when `mode: off`.
+
+#### Simultaneous remote and LAN (`pairing.mode: both`)
+
+`pairing.mode: both` combines the remote and LAN surfaces in one run:
+
+```yaml
+pairing:
+  mode: both
+  tls:
+    mode: off
+```
+
+It requires network mode `proxy` and the `pasta` backend (same as `lan`),
+adds the OpenTunnel hosts to the proxy allowlist, and starts both the
+OpenTunnel tunnel and the host LAN relay against the same sandbox server and
+port. One persistent identity scope supplies a single sandbox password,
+OpenTunnel route/identity and port for both surfaces; `pairing.tls` terminates
+TLS on the LAN relay only. No new network path is introduced: `both` exposes
+the server to the internet through OpenTunnel and, subject to
+`pairing.lan_addresses`, on the LAN at the same time. Pair via `/terminal` with
+either `opencode pair --remote` or `opencode pair --url http(s)://...`.
 
 ## Configuration
 
@@ -274,8 +295,8 @@ The sandboxed process starts from a cleared environment: only `HOME`, `PATH`,
 the proxy variables, and a small locale/terminal passthrough list are
 forwarded. The in-sandbox `service.json` gets a
 sandbox-only password and never the host one; with a persistent identity
-(remote pairing or LAN) the password, route and endpoint are reused across runs
-so clients reconnect.
+(remote pairing, LAN or both) the password, route and endpoint are reused across
+runs so clients reconnect.
 
 ## Security model
 
@@ -297,7 +318,9 @@ confidentiality boundary:
   the launcher's only write (the persistent port) happens host-side before the
   sandbox starts. A config an untrusted repository ships is still applied as-is:
   review it before running an untrusted project, since it can weaken network,
-  seccomp, env, pairing, identity or LAN isolation.
+  seccomp, env, pairing, identity or LAN/TLS isolation. `pairing.mode: both`
+  deliberately enables dual exposure (internet OpenTunnel and host LAN relay)
+  from one persistent identity, password, port and TLS selection.
 - Persistent identities live in `~/.local/state/opencode-sandbox/project/<key>/identity/`
   (or `.../shared/identity/`) and are never bound into the sandbox; only the
   OpenTunnel key/certificate directory is exposed there (writable). The sandbox
@@ -308,7 +331,8 @@ confidentiality boundary:
   `0.0.0.0` exposes on every interface. The relay forwards only to the fixed
   sandbox port, so it does not widen egress. Prefer
   `pairing.lan_addresses: private` or an explicit LAN address, and enable
-  `pairing.tls` on untrusted networks.
+  `pairing.tls` on untrusted networks (applies to the LAN relay in `lan` and
+  `both`).
   Generated certificates and supplied cert/key stay host-side and are never
   bound into the sandbox; generated project TLS directories are masked out of
   the sandbox state bind.
@@ -318,11 +342,15 @@ confidentiality boundary:
   `.../shared/`. Old layouts (flat `opencode-sandbox/<key>`, `projects/<key>`,
   `identity/`, `tls/`, `proxy/`, `pair/`) are ignored and left untouched.
   `project` and `shared` are reserved project keys.
-- Remote pairing (`pairing.mode: remote`) adds the OpenTunnel hosts to the
-  proxy allowlist, gives the sandbox a writable copy of the config directory,
-  and exposes the sandbox server to the internet through OpenTunnel. Pairing is
-  performed inside the sandbox via `/terminal` and `opencode pair --remote`; no
-  one-time pairing links, QR codes or pairing state files are created host-side.
+- Remote pairing (`pairing.mode: remote` or `both`) adds the OpenTunnel hosts
+  to the proxy allowlist, gives the sandbox a writable copy of the config
+  directory, and exposes the sandbox server to the internet through OpenTunnel.
+  `both` also starts the host LAN relay on the configured LAN addresses at the
+  same time, using the same sandbox-only password and persisted identity, so the
+  server is exposed on both surfaces simultaneously. Pairing is performed
+  inside the sandbox via `/terminal` with `opencode pair --remote` and/or
+  `opencode pair --url http(s)://...`; no one-time pairing links, QR codes or
+  pairing state files are created host-side.
 - The default `runtime.tty: isolated` starts the sandboxed command in its own terminal
   session (bwrap `--new-session`), so the kernel blocks `TIOCSTI` keystroke
   injection into your host terminal; the trade-off is that the TUI does not

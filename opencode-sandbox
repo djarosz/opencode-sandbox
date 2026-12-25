@@ -48,7 +48,7 @@ Environment variables:
       OpenCode models, OpenCode web search providers, and the OpenCode
       notification relay).
   OPENCODE_SANDBOX_PAIRING_MODE
-      Pairing exposure mode: off (default), remote or lan.
+      Pairing exposure mode: off (default), remote, lan or both.
         off    - no identity store, no identity lock, no LAN relay and no
                  inbound listener.
         remote - expose the sandbox server through OpenTunnel (and let
@@ -69,15 +69,21 @@ Environment variables:
                  OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES. Traffic is plain HTTP
                  unless pairing.tls is enabled (TLS is terminated by the host
                  relay; protected only by the sandbox password otherwise).
+        both   - combine remote and lan in one run, sharing one sandbox
+                 password, port, identity and TLS selection. Requires
+                 OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta backend; it
+                 exposes the server through OpenTunnel and the host LAN relay
+                 at the same time.
       Pairing is done inside the sandboxed opencode TUI via /terminal:
-      `opencode pair --remote` for remote mode, or
-      `opencode pair --url http://<lan_address>:<port>` for LAN mode (use
+      `opencode pair --remote` for remote/both, or
+      `opencode pair --url http://<lan_address>:<port>` for LAN/both (use
       https:// when TLS is enabled).
   OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES
-      Space- or comma-separated LAN bind addresses for pairing.mode=lan. Each
-      entry is an IPv4 literal, `private` (the discovered private IPv4 LAN
-      address), or a DNS hostname resolved to all of its IPv4 addresses. All
-      addresses are bound on the same port and served by the LAN relay.
+      Space- or comma-separated LAN bind addresses for pairing.mode=lan or
+      both. Each entry is an IPv4 literal, `private` (the discovered private
+      IPv4 LAN address), or a DNS hostname resolved to all of its IPv4
+      addresses. All addresses are bound on the same port and served by the
+      LAN relay.
       Default: [127.0.0.1]. `0.0.0.0` is valid only as the sole entry.
       Resolution failure prints a warning on stderr and exits non-zero before
       the proxy, relay and sandbox start; every resolved address must also
@@ -87,7 +93,7 @@ Environment variables:
       identity per project sandbox key), shared (one identity for all projects,
       one active run at a time) or off (no persistence; random per-run
       password/port). It is a scope selector, not an enablement: without
-      pairing.mode remote or lan it is inert. The identity store lives in
+      pairing.mode remote, lan or both it is inert. The identity store lives in
       ~/.local/state/opencode-sandbox/project/<key>/identity/ (or
       ~/.local/state/opencode-sandbox/shared/identity/) and is never bound
       into the sandbox; only the OpenTunnel keys are exposed there.
@@ -95,7 +101,7 @@ Environment variables:
       Space- or comma-separated http(s) origins allowed for browser clients on
       the LAN (written as the service config `cors` array). Empty by default.
   OPENCODE_SANDBOX_PAIRING_TLS_MODE
-      TLS termination at the host-side LAN relay (pairing.mode=lan only):
+      TLS termination at the host-side LAN relay (pairing.mode=lan or both):
         off      - plain HTTP (default)
         generate - self-signed EC P-384 certificate (CN/SAN from
                    OPENCODE_SANDBOX_PAIRING_TLS_HOST or
@@ -114,10 +120,12 @@ Environment variables:
   OPENCODE_SANDBOX_PAIRING_TLS_CERT
       Path to the certificate/fullchain PEM for pairing.tls.mode=on. `~`
       expands; relative paths resolve from the project directory. Ignored
-      for mode=off/generate. Required when pairing.mode=lan and mode=on.
+      for mode=off/generate. Required when pairing.mode is lan or both and
+      mode=on.
   OPENCODE_SANDBOX_PAIRING_TLS_KEY
       Path to the private key PEM for pairing.tls.mode=on. Ignored for
-      mode=off/generate. Required when pairing.mode=lan and mode=on.
+      mode=off/generate. Required when pairing.mode is lan or both and
+      mode=on.
   OPENCODE_SANDBOX_PROJECT_IDENTITY_RESET
       Set to "1" to remove the selected scope's persisted password and
       OpenTunnel identity (forcing a new password/route on the next run) while
@@ -176,7 +184,7 @@ Configuration files:
     network: mode (proxy|offline|host), backend (pasta|slirp4netns),
       allow_hosts (string or list), port (int), tunnel_idle (number, seconds),
       max_tunnels (int, 0 disables the cap);
-    pairing: mode (off|remote|lan), lan_addresses (string or list of
+    pairing: mode (off|remote|lan|both), lan_addresses (string or list of
       IPv4|private|hostname), lan_cors (string or list), tls: mode
       (off|generate|on), host (IP or hostname), cert (path), key (path);
     project: key (state-dir key), identity (project|shared|off);
@@ -198,28 +206,29 @@ SDKMAN_DIR, JAVA_HOME, the proxy variables and a small locale/terminal
 passthrough list (ENV_PASSTHROUGH) are forwarded; extras come from
 OPENCODE_SANDBOX_RUNTIME_EXTRA_ENV. The in-sandbox service.json gets a sandbox-only
 password and never the host one; with a persistent identity (pairing.mode
-remote or lan) that password is reused across runs so clients stay paired.
+remote, lan or both) that password is reused across runs so clients stay paired.
 
 Pairing is performed inside the sandboxed opencode TUI via /terminal:
-`opencode pair --remote` for pairing.mode=remote, or
-`opencode pair --url http://<lan_address>:<port>` for pairing.mode=lan (the
-advertised URL becomes `https://<host>:<port>` when pairing.tls is enabled;
+`opencode pair --remote` for pairing.mode=remote or both, or
+`opencode pair --url http://<lan_address>:<port>` for pairing.mode=lan or both
+(the advertised URL becomes `https://<host>:<port>` when pairing.tls is enabled;
 LAN TLS is terminated by the host relay and cert/key stay host-only). The
 launcher does not create pairing links, codes or QR files host-side. For
-pairing.mode=remote the launcher injects a stable remote route label; the
-sandbox server establishes the tunnel on startup. For pairing.mode=lan the
-launcher publishes the sandbox server on host loopback through pasta, runs the
-host LAN relay and prints the stable LAN URL(s); with pairing.tls the relay
-terminates TLS and the generated certificate/private key remain host-only
-(project scope: ~/.local/state/opencode-sandbox/project/<key>/tls/, a
-sibling of the sandbox state bind; shared scope:
-~/.local/state/opencode-sandbox/shared/tls/). The relay only forwards to that
-fixed upstream and does not widen egress.
+pairing.mode=remote or both the launcher injects a stable remote route label;
+the sandbox server establishes the tunnel on startup. For pairing.mode=lan or
+both the launcher publishes the sandbox server on host loopback through pasta,
+runs the host LAN relay and prints the stable LAN URL(s); with pairing.tls the
+relay terminates TLS and the generated certificate/private key remain host-only
+(project scope: ~/.local/state/opencode-sandbox/project/<key>/tls/, a sibling of
+the sandbox state bind; shared scope: ~/.local/state/opencode-sandbox/shared/tls/).
+The relay only forwards to that fixed upstream and does not widen egress.
+`pairing.mode=both` exposes both surfaces at once from one identity, password,
+port and TLS selection; it requires proxy mode and the pasta backend.
 
-Without pairing.mode remote or lan the launcher creates no identity store, takes no
-identity lock, starts no LAN relay, claims no port and writes no config: the
-exposure is exactly the allowlisted outbound proxy (or offline/host network).
-LAN ingress does not widen egress; the proxy allowlist still applies.
+Without pairing.mode remote, lan or both the launcher creates no identity store,
+takes no identity lock, starts no LAN relay, claims no port and writes no
+config: the exposure is exactly the allowlisted outbound proxy (or offline/host
+network). LAN ingress does not widen egress; the proxy allowlist still applies.
 
 Isolation limits: this is a write-scope and network sandbox, not a
 confidentiality boundary. The workload can read (and write) the host opencode
@@ -299,11 +308,11 @@ DEFAULT_ALLOW_HOSTS = (
 )
 PROXY_PORT = 443
 
-# Opt-in `opencode pair --remote` support. When pairing.mode is remote the
-# sandbox gets a writable copy of CONFIG_DIR and these extra hosts are added
+# Opt-in `opencode pair --remote` support. When pairing.mode is remote or both
+# the sandbox gets a writable copy of CONFIG_DIR and these extra hosts are added
 # to the proxy allowlist (the OpenTunnel relay/control plane).
 REMOTE_PAIR_ALLOW_HOSTS = "opentunnel.xyz *.opentunnel.xyz *.anomalyco.workers.dev"
-PAIRING_MODES = ("off", "remote", "lan")
+PAIRING_MODES = ("off", "remote", "lan", "both")
 DEFAULT_PAIRING_MODE = "off"
 LAN_ADDRESSES_ENV = "OPENCODE_SANDBOX_PAIRING_LAN_ADDRESSES"
 DEFAULT_LAN_ADDRESSES: tuple[str, ...] = ("127.0.0.1",)
@@ -326,8 +335,8 @@ TLS_SUBDIR = "tls"
 PROXY_SUBDIR = "proxy"
 
 # Persistent identity settings (identity/persistent-connections.md). Pairing
-# defaults to off: without pairing.mode remote or lan the launcher creates no
-# identity store, takes no lock and writes no config.
+# defaults to off: without pairing.mode remote, lan or both the launcher creates
+# no identity store, takes no lock and writes no config.
 IDENTITY_SCOPES = ("project", "shared", "off")
 DEFAULT_IDENTITY_SCOPE = "project"
 
@@ -1323,7 +1332,7 @@ def selected_tty_mode() -> str:
 
 
 def selected_pairing_mode() -> str:
-    """Pairing exposure mode: ``off`` (default), ``remote`` or ``lan``."""
+    """Pairing exposure mode: ``off`` (default), ``remote``, ``lan`` or ``both``."""
     raw = os.environ.get("OPENCODE_SANDBOX_PAIRING_MODE", DEFAULT_PAIRING_MODE)
     if raw not in PAIRING_MODES:
         die(
@@ -2121,7 +2130,8 @@ def prepare_lan_tls(
     """Resolve advertised hosts and build the LAN relay TLS context.
 
     Returns ``(ssl_context, advertised_hosts, generated_tls_dir)``. TLS is
-    only active for ``pairing.mode=lan``; the caller invokes this only then.
+    only active for ``pairing.mode=lan`` or ``both``; the caller invokes this
+    only then.
     """
     resolution = _as_lan_resolution(lan_addresses)
     tls_host = tls_host_raw.strip()
@@ -4013,6 +4023,7 @@ def setup_remote_pair_config(
     password: str | None = None,
     remote_route: str | None = None,
     remote_accepted: bool | None = None,
+    cors: Sequence[str] | None = None,
 ) -> list[str]:
     """Prepare the writable config copy and return the CONFIG_DIR bind args."""
     try:
@@ -4023,6 +4034,7 @@ def setup_remote_pair_config(
             password=password,
             remote_route=remote_route,
             remote_accepted=remote_accepted,
+            cors=cors,
         )
     except OSError as exc:
         # Do not leak a partially populated copy on the die() path.
@@ -4107,8 +4119,8 @@ def main() -> int:
         die("OPENCODE_SANDBOX_NETWORK_ALLOW_HOSTS must not be empty in proxy mode")
     pairing_mode = selected_pairing_mode()
     tls_mode = selected_tls_mode()
-    remote_pair = pairing_mode == "remote"
-    lan_enabled = pairing_mode == "lan"
+    remote_pair = pairing_mode in ("remote", "both")
+    lan_enabled = pairing_mode in ("lan", "both")
     if remote_pair and net_mode == "proxy":
         extend_allow_hosts(allow_hosts)
     extra_env_names = extra_passthrough_names()
@@ -4118,8 +4130,8 @@ def main() -> int:
     identity_scope = selected_identity_scope()
     if lan_enabled and net_mode != "proxy":
         die(
-            "pairing.mode=lan requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the "
-            "pasta backend"
+            f"pairing.mode={pairing_mode} requires "
+            "OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta backend"
         )
     identity_active = pairing_mode != "off" and identity_scope != "off"
     if pairing_mode != "off" and identity_scope == "off":
@@ -4142,32 +4154,42 @@ def main() -> int:
             else lan_addresses_raw
         )
     if remote_pair:
-        if net_mode == "proxy":
-            reach = (
-                f"the proxy allowlist is extended with {REMOTE_PAIR_ALLOW_HOSTS}, "
-                "which can expose the sandbox server to the internet"
-            )
-        elif net_mode == "host":
-            reach = (
-                "it shares the host network, which can expose the sandbox server "
-                "to the internet"
-            )
-        else:
-            reach = (
-                "but offline mode has no network, so `opencode pair --remote` "
-                "cannot reach the relay"
-            )
         persistence = (
             "the sandbox password, tunnel identity, route and endpoint persist "
             "across runs"
             if identity_active
             else "identity persistence is disabled for this run"
         )
-        print(
-            "warning: OPENCODE_SANDBOX_PAIRING_MODE=remote is enabled; the sandbox gets "
-            f"a writable copy of the config directory and {reach}; {persistence}.",
-            file=sys.stderr,
-        )
+        if pairing_mode == "both":
+            print(
+                "warning: OPENCODE_SANDBOX_PAIRING_MODE=both is enabled; the sandbox "
+                "gets a writable copy of the config directory, exposes its server "
+                "through OpenTunnel on the internet (the proxy allowlist is "
+                f"extended with {REMOTE_PAIR_ALLOW_HOSTS}) and through the host LAN "
+                f"relay on the configured LAN addresses; {persistence}.",
+                file=sys.stderr,
+            )
+        else:
+            if net_mode == "proxy":
+                reach = (
+                    f"the proxy allowlist is extended with {REMOTE_PAIR_ALLOW_HOSTS}, "
+                    "which can expose the sandbox server to the internet"
+                )
+            elif net_mode == "host":
+                reach = (
+                    "it shares the host network, which can expose the sandbox server "
+                    "to the internet"
+                )
+            else:
+                reach = (
+                    "but offline mode has no network, so `opencode pair --remote` "
+                    "cannot reach the relay"
+                )
+            print(
+                "warning: OPENCODE_SANDBOX_PAIRING_MODE=remote is enabled; the sandbox gets "
+                f"a writable copy of the config directory and {reach}; {persistence}.",
+                file=sys.stderr,
+            )
 
     net_backend = ""
     net_bin = ""
@@ -4176,8 +4198,8 @@ def main() -> int:
         net_backend, net_bin = select_net_backend()
         if lan_enabled and net_backend != "pasta":
             die(
-                "pairing.mode=lan requires OPENCODE_SANDBOX_NETWORK_MODE=proxy and the "
-                "pasta backend"
+                f"pairing.mode={pairing_mode} requires "
+                "OPENCODE_SANDBOX_NETWORK_MODE=proxy and the pasta backend"
             )
         if net_backend == "slirp4netns":
             # Resolve once so the warning matches what is actually applied.
@@ -4224,8 +4246,8 @@ def main() -> int:
     sweep_stale_files(sandbox_state_dir, ("service-config-*.json", ".net-sync-*"))
     sweep_stale_dirs(sandbox_state_dir, "config-*")
 
-    # Identity store: only for an explicitly enabled pairing mode (remote or
-    # lan) with a persistence scope other than `off`. Default runs create
+    # Identity store: only for an explicitly enabled pairing mode (remote, lan
+    # or both) with a persistence scope other than `off`. Default runs create
     # nothing and take no lock.
     identity_dir: Path | None = None
     identity_lock_fd = -1
@@ -4260,8 +4282,8 @@ def main() -> int:
             except OSError as exc:
                 die(f"cannot prepare the OpenTunnel identity dir: {exc}")
 
-    # LAN relay TLS (pairing.tls): only active with pairing.mode=lan. The
-    # certificate/key are host-only and never bound into the sandbox.
+    # LAN relay TLS (pairing.tls): only active with pairing.mode=lan or both.
+    # The certificate/key are host-only and never bound into the sandbox.
     lan_ssl_context: ssl.SSLContext | None = None
     lan_hosts: list[str] = []
     if lan_enabled:
@@ -4491,6 +4513,7 @@ def main() -> int:
             password=persisted_password,
             remote_route=remote_route_label,
             remote_accepted=remote_accepted,
+            cors=lan_cors if lan_enabled else None,
         )
         per_run_service_path = sandbox_config_dir / "service.json"
 

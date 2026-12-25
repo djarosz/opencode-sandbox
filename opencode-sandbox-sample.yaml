@@ -108,11 +108,11 @@ network:
   max_tunnels: 64
 
 # =============================================================================
-# pairing - opt-in remote and LAN endpoints (mutually exclusive)
+# pairing - opt-in remote and LAN endpoints (remote, lan, or both)
 # =============================================================================
 pairing:
-  # Pairing exposure mode; modes are mutually exclusive.
-  #   Values:  off | remote | lan
+  # Pairing exposure mode.
+  #   Values:  off | remote | lan | both
   #            off    - no identity store, lock, LAN relay or inbound listener
   #            remote - expose the sandbox server through OpenTunnel: gives
   #                     the sandbox a writable copy of the config tree, adds
@@ -127,12 +127,18 @@ pairing:
   #                     the TUI via /terminal:
   #                     `opencode pair --url http://<lan_address>:<port>` (or
   #                     `https://...` with TLS).
+  #            both   - combine remote and lan in one run with one shared
+  #                     identity, password, port and TLS selection; requires
+  #                     network.mode: proxy and the pasta backend. The server
+  #                     is exposed through OpenTunnel and the host LAN relay
+  #                     at the same time. Pair via /terminal with either
+  #                     `opencode pair --remote` or `opencode pair --url ...`.
   #   Default: off
   #   Env:     OPENCODE_SANDBOX_PAIRING_MODE
   mode: off
 
-  # LAN bind addresses for pairing.mode: lan. All resolved IPv4 addresses are
-  # bound on the same port and served by the LAN relay.
+  # LAN bind addresses for pairing.mode: lan or both. All resolved IPv4
+  # addresses are bound on the same port and served by the LAN relay.
   #   Values:  non-empty list of <ipv4> | private | <hostname>, or one
   #            space/comma-separated string
   #            IPv4 literal  - used directly (0.0.0.0 only as the sole entry)
@@ -148,14 +154,14 @@ pairing:
     - 127.0.0.1
 
   # CORS origins allowed for browser clients on the LAN (the opencode service
-  # config requires an array). No paths or credentials. Use https:// origins
-  # when pairing.tls is enabled.
+  # config requires an array; used by pairing.mode: lan or both). No paths or
+  # credentials. Use https:// origins when pairing.tls is enabled.
   #   Values:  list of http(s) origins, or one space/comma-separated string
   #   Default: [] (none)
   #   Env:     OPENCODE_SANDBOX_PAIRING_LAN_CORS
   lan_cors: []
 
-  # TLS termination at the host-side LAN relay (pairing.mode: lan only).
+  # TLS termination at the host-side LAN relay (pairing.mode: lan or both).
   # Certificate and key stay host-side and are never bound into the sandbox.
   tls:
     # TLS mode.
@@ -205,7 +211,7 @@ project:
   key: opencode-sandbox-key
 
   # Persistent identity scope for remote/LAN reconnection. A scope selector,
-  # not an enablement: it only matters when pairing.mode is remote or lan.
+  # not an enablement: it only matters when pairing.mode is remote, lan or both.
   # Values are case-sensitive and must be lowercase.
   #   Values:  project | shared | off
   #            project - one identity per project sandbox key
